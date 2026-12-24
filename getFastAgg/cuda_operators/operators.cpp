@@ -49,7 +49,8 @@ std::vector<torch::Tensor> forward_edge_softmax_cuda(
     torch::Tensor indices,
     torch::Tensor input_feat,
     int node_num_per_block,
-    int num_heads
+    int num_heads,
+    bool synchronize
 );
 std::vector<torch::Tensor> backward_edge_softmax_cuda(
     torch::Tensor indptr,
@@ -57,7 +58,8 @@ std::vector<torch::Tensor> backward_edge_softmax_cuda(
     torch::Tensor d_output,
     torch::Tensor output,
     int node_num_per_block,
-    int num_heads
+    int num_heads,
+    bool synchronize
 );
 std::vector<torch::Tensor> forward_balanced_edge_softmax_cuda(// balanced_softmax
     torch::Tensor indptr,
@@ -169,19 +171,22 @@ std::vector<torch::Tensor> forward_edge_softmax(// edge_softmax
     torch::Tensor indices,
     torch::Tensor input_feat,
     int node_num_per_block,
-    int num_heads
+    int num_heads,
+    bool synchronize
 ){
     CHECK_INPUT(indptr);
     CHECK_INPUT(indices);
     CHECK_INPUT(input_feat);
+    TORCH_CHECK(indptr.device() == input_feat.device(), "indptr and input_feat must share a CUDA device");
 
     auto result = forward_edge_softmax_cuda(
         indptr,
         indices,
         input_feat,
         node_num_per_block,
-        num_heads);
-    if (!result.empty()) {
+        num_heads,
+        synchronize);
+    if (synchronize && !result.empty()) {
         auto& d_input = result[0];
         
         if (d_input.numel() > 0) {
@@ -388,12 +393,15 @@ std::vector<torch::Tensor> backward_edge_softmax(// edge_softmax backward
     torch::Tensor d_output,
     torch::Tensor output,
     int node_num_per_block,
-    int num_heads
+    int num_heads,
+    bool synchronize
 ){
     CHECK_INPUT(indptr);
     CHECK_INPUT(indices);
     CHECK_INPUT(d_output);
     CHECK_INPUT(output);
+    TORCH_CHECK(indptr.device() == d_output.device() && output.device() == d_output.device(),
+                "indptr, d_output and output must share a CUDA device");
 
     auto result =  backward_edge_softmax_cuda(
         indptr,
@@ -401,8 +409,9 @@ std::vector<torch::Tensor> backward_edge_softmax(// edge_softmax backward
         d_output,
         output,
         node_num_per_block,
-        num_heads);
-    if (!result.empty()) {
+        num_heads,
+        synchronize);
+    if (synchronize && !result.empty()) {
         auto& d_input = result[0];
         
         if (d_input.numel() > 0) {
@@ -610,8 +619,13 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   // global-based
   m.def("forward_tgat", &computation_aware_forward_tgat, "computation_aware_forward_tgat (CUDA)");
   m.def("backward_tgat", &computation_aware_backward_tgat, "computation_aware_backward_tgat (CUDA)");
-  m.def("forward_edge_softmax", &forward_edge_softmax, "esm (CUDA)");
-  m.def("backward_edge_softmax", &backward_edge_softmax, "esm (CUDA)");
+  m.attr("has_async_esm") = true;
+  m.def("forward_edge_softmax", &forward_edge_softmax, "esm (CUDA)",
+        py::arg("indptr"), py::arg("indices"), py::arg("input_feat"),
+        py::arg("node_num_per_block"), py::arg("num_heads"), py::arg("synchronize") = true);
+  m.def("backward_edge_softmax", &backward_edge_softmax, "esm (CUDA)",
+        py::arg("indptr"), py::arg("indices"), py::arg("d_output"), py::arg("output"),
+        py::arg("node_num_per_block"), py::arg("num_heads"), py::arg("synchronize") = true);
   // csr-based
   m.def("forward_tgat_shd", &computation_aware_forward_tgat_shd, "computation_aware_forward_tgat (CUDA)");
   m.def("backward_tgat_shd", &computation_aware_backward_tgat_shd, "computation_aware_backward_tgat_shd (CUDA)");

@@ -1,4 +1,7 @@
 #include <torch/extension.h>
+#include <c10/cuda/CUDAException.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAStream.h>
 
 #include <cuda.h>
 #include <cuda_runtime.h>
@@ -57,23 +60,32 @@ std::vector<torch::Tensor> forward_edge_softmax_cuda(// best version
     torch::Tensor indices,
     torch::Tensor input_feat,
     int node_num_per_block,
-    int num_heads
+    int num_heads,
+    bool synchronize
 )
 {   
+    const c10::cuda::CUDAGuard device_guard(input_feat.device());
+    const auto stream = c10::cuda::getCurrentCUDAStream(input_feat.get_device());
     int edge_num = input_feat.size(0);// 1882
     int node_num = indptr.size(0)-1;// 396
-    auto output = torch::zeros({edge_num, num_heads}, torch::kCUDA);// edge_num * 2
+    auto output = torch::zeros({edge_num, num_heads}, input_feat.options());
+    if (edge_num == 0) {
+        return {output};
+    }
     const dim3 threads(num_heads, node_num_per_block, 1);// 32, 2
     const dim3 blocks((node_num+node_num_per_block-1)/node_num_per_block, 1);// 369, 1
     // int shared_memory = 2 * 2 * node_num_per_block * sizeof(float);
     AT_DISPATCH_FLOATING_TYPES(input_feat.scalar_type(), "forward_edge_softmax_cuda_kernel", ([&] {
-                                    forward_edge_softmax_cuda_kernel<scalar_t><<<blocks, threads>>>(
+                                    forward_edge_softmax_cuda_kernel<scalar_t><<<blocks, threads, 0, stream>>>(
                                         indptr.packed_accessor32<int,1,torch::RestrictPtrTraits>(),
                                         input_feat.packed_accessor32<scalar_t,2,torch::RestrictPtrTraits>(),
                                         output.packed_accessor32<scalar_t,2,torch::RestrictPtrTraits>()
                                     );
                                 }));
-    cudaDeviceSynchronize();
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    if (synchronize) {
+        C10_CUDA_CHECK(cudaDeviceSynchronize());
+    }
     return {output};
 }
 std::vector<torch::Tensor> backward_edge_softmax_cuda(// best version
@@ -82,18 +94,24 @@ std::vector<torch::Tensor> backward_edge_softmax_cuda(// best version
     torch::Tensor d_output,
     torch::Tensor output,
     int node_num_per_block,
-    int num_heads
+    int num_heads,
+    bool synchronize
 )
 {   
+    const c10::cuda::CUDAGuard device_guard(d_output.device());
+    const auto stream = c10::cuda::getCurrentCUDAStream(d_output.get_device());
     int dimFeat = d_output.size(1);// 2
     int edge_num = d_output.size(0);// 1882
     int node_num = indptr.size(0)-1;// 396
-    auto d_input = torch::zeros({edge_num, dimFeat}, torch::kCUDA);// edge_num * 2
+    auto d_input = torch::zeros({edge_num, dimFeat}, d_output.options());
+    if (edge_num == 0) {
+        return {d_input};
+    }
     const dim3 threads(num_heads, node_num_per_block, 1);
     const dim3 blocks((node_num + node_num_per_block-1)/node_num_per_block, 1);// 369, 1
     // int shared_memory = 2 * node_num_per_block * sizeof(float);
     AT_DISPATCH_FLOATING_TYPES(d_output.scalar_type(), "backward_edge_softmax_cuda_kernel", ([&] {
-        backward_edge_softmax_cuda_kernel<scalar_t><<<blocks, threads>>>(
+        backward_edge_softmax_cuda_kernel<scalar_t><<<blocks, threads, 0, stream>>>(
             indptr.packed_accessor32<int, 1, torch::RestrictPtrTraits>(),
             d_output.packed_accessor32<scalar_t, 2, torch::RestrictPtrTraits>(),
             output.packed_accessor32<scalar_t, 2, torch::RestrictPtrTraits>(),
@@ -101,7 +119,10 @@ std::vector<torch::Tensor> backward_edge_softmax_cuda(// best version
         );
     }));
 
-    cudaDeviceSynchronize();
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    if (synchronize) {
+        C10_CUDA_CHECK(cudaDeviceSynchronize());
+    }
     return {d_input};
 }
 std::vector<torch::Tensor> forward_balanced_edge_softmax_cuda(// csr

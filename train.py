@@ -22,6 +22,7 @@ parser.add_argument("--cache_ratio",type=float,default=1,help='the cache rate fo
 parser.add_argument('--csr_out', type=int, default=1, help='use the CT default')
 # compute technique
 parser.add_argument('--fast_esm', type=int, default=1, help='the technique in fast edge-softmax.')
+parser.add_argument('--async_esm', action='store_true', help='run fast_esm=1 on the current CUDA stream without host synchronization')
 parser.add_argument('--fast_agg', type=int, default=1, help='the technique in fast aggegrate.')
 parser.add_argument('--fused_kv', action='store_true', help='merge key and value projections in full-feature temporal attention')
 parser.add_argument('--fused_adam', action='store_true', help='use PyTorch fused CUDA Adam')
@@ -45,7 +46,7 @@ from fast_util.topologyAware import calculate_similarity, getBlossomBindMode
 from fast_util.slimCache import *
 from fast_util.helper import *
 from fast_util.efficientGOP import fm
-fm.init_gop(args.fast_agg, args.fast_esm, args.csr_out)
+fm.init_gop(args.fast_agg, args.fast_esm, args.csr_out, async_esm=args.async_esm)
 
 import torch
 import time

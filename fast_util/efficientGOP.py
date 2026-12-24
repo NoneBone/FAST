@@ -9,6 +9,7 @@ class forwardManager(object):
     def __init__(self):
         self.fastAggFlag = 0
         self.fastESMFlag = 0
+        self.async_esm = False
         self.CSR_OUT = 0
         self.reduceSize = 16
         self.node_num_per_block = 1
@@ -23,9 +24,14 @@ class forwardManager(object):
         self.fastDrop = 0
 
 
-    def init_gop(self, fast_agg=0, fast_esm=0, csr_out=0):
+    def init_gop(self, fast_agg=0, fast_esm=0, csr_out=0, async_esm=False):
+        if async_esm and fast_esm != 1:
+            raise ValueError("async edge softmax requires --fast_esm 1")
+        if async_esm and not getattr(fastAgg, "has_async_esm", False):
+            raise RuntimeError("Rebuild and load fastAgg before enabling --async_esm")
         self.fastAggFlag = fast_agg
         self.fastESMFlag = fast_esm
+        self.async_esm = async_esm
         self.CSR_OUT = csr_out
         
         # block set by the method, 1 for FAST, 2 for naive
@@ -74,8 +80,11 @@ class ESM_Function_TGAT(torch.autograd.Function):
     def forward(ctx, dst_eid, src_eid_9764, input_feat, node_num_7882, num_heads=2):
         indptr = dst_eid
         indices = src_eid_9764 
+        # The synchronous call also supports extensions built before the optional argument.
+        ctx.esm_sync_args = (False,) if fm.async_esm else ()
         if fm.fastESMFlag == 1:
-            X_prime = fastAgg.forward_edge_softmax(indptr, indices, input_feat, fm.node_num_per_block, num_heads)[0]
+            X_prime = fastAgg.forward_edge_softmax(
+                indptr, indices, input_feat, fm.node_num_per_block, num_heads, *ctx.esm_sync_args)[0]
         elif fm.fastESMFlag == 2:
             X_prime = fastAgg.forward_csr_edge_softmax(indptr, indices, input_feat, fm.node_num_per_block, fm.reduceSize)[0]
         ctx.src_nodes = node_num_7882 
@@ -93,7 +102,8 @@ class ESM_Function_TGAT(torch.autograd.Function):
         if not output.is_contiguous():
             output = output.contiguous()
         if fm.fastESMFlag == 1:
-            d_x = fastAgg.backward_edge_softmax(indptr, indices, d_input, output,  fm.node_num_per_block, num_heads)[0]
+            d_x = fastAgg.backward_edge_softmax(
+                indptr, indices, d_input, output, fm.node_num_per_block, num_heads, *ctx.esm_sync_args)[0]
         elif fm.fastESMFlag == 2:
             d_x = fastAgg.backward_csr_edge_softmax(indptr, indices, d_input, output, fm.node_num_per_block, fm.reduceSize)[0]
         else:

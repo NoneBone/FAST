@@ -28,7 +28,13 @@
   --fast_agg 1 --fast_esm 1 --slim_trans 2 --thread_bind 4 \
   --fused_kv --fused_adam --host_cache_fetch
 
+# 优化3：同步
 
+PYTHONPATH="$PWD/getFastAgg/build/esm-local${PYTHONPATH:+:$PYTHONPATH}" \
+/home/l8w/miniconda3/envs/cp38/bin/python train.py \
+--cache_method 2 --cache_ratio 0.2 --csr_out 1 --fast_agg 1 \
+--fast_esm 1 --slim_trans 2 --thread_bind 4 \
+--fused_kv --fused_adam --host_cache_fetch --async_esm
 ```
 
 ## 2. profile
