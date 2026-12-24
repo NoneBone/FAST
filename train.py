@@ -23,6 +23,8 @@ parser.add_argument('--csr_out', type=int, default=1, help='use the CT default')
 # compute technique
 parser.add_argument('--fast_esm', type=int, default=1, help='the technique in fast edge-softmax.')
 parser.add_argument('--fast_agg', type=int, default=1, help='the technique in fast aggegrate.')
+parser.add_argument('--fused_kv', action='store_true', help='merge key and value projections in full-feature temporal attention')
+parser.add_argument('--fused_adam', action='store_true', help='use PyTorch fused CUDA Adam')
 parser.add_argument('--tqdm_on', type=int, default=1, help='open the tqdm for better visualization of training process')
 # deperated
 parser.add_argument('--config', type=str,default='', help='(deperated) config by model_name and neighbor_num')
@@ -127,10 +129,12 @@ gnn_dim_edge = 0 if edge_feats is None else edge_feats.shape[1]
 combine_first = False
 if 'combine_neighs' in train_param and train_param['combine_neighs']:
     combine_first = True
-model = GeneralModel(gnn_dim_node, gnn_dim_edge, sample_param, memory_param, gnn_param, train_param, combined=combine_first).cuda()
+model = GeneralModel(gnn_dim_node, gnn_dim_edge, sample_param, memory_param, gnn_param, train_param,
+                     combined=combine_first, fused_kv=args.fused_kv).cuda()
 mailbox = MailBox(memory_param, g['indptr'].shape[0] - 1, gnn_dim_edge) if memory_param['type'] != 'none' else None
 creterion = torch.nn.BCEWithLogitsLoss()
-optimizer = torch.optim.Adam(model.parameters(), lr=train_param['lr'])
+adam_options = {'fused': True} if args.fused_adam else {}
+optimizer = torch.optim.Adam(model.parameters(), lr=train_param['lr'], **adam_options)
 
 if 'all_on_gpu' in train_param and train_param['all_on_gpu']:
     if node_feats is not None:

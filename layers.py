@@ -59,7 +59,8 @@ class EdgePredictor(torch.nn.Module):
 
 class TransfomerAttentionLayer(torch.nn.Module):
 
-    def __init__(self, dim_node_feat, dim_edge_feat, dim_time, num_head, dropout, att_dropout, dim_out, combined=False):
+    def __init__(self, dim_node_feat, dim_edge_feat, dim_time, num_head, dropout, att_dropout, dim_out,
+                 combined=False, fused_kv=False):
         super(TransfomerAttentionLayer, self).__init__()
         self.num_head = num_head
         self.dim_node_feat = dim_node_feat
@@ -71,6 +72,7 @@ class TransfomerAttentionLayer(torch.nn.Module):
         self.negative_slope = 0.2
         self.att_act = torch.nn.LeakyReLU(self.negative_slope)
         self.combined = combined
+        self.fused_kv = fused_kv
         if dim_time > 0:
             self.time_enc = TimeEncode(dim_time)
         if combined:
@@ -167,8 +169,15 @@ class TransfomerAttentionLayer(torch.nn.Module):
                                              b.srcdata['h'], b.edata['f'], b.edges()[1], time_feat, zero_time_feat, b.num_dst_nodes(), self.dim_out)
                 else:
                     Q = self.w_q(torch.cat([b.srcdata['h'][:b.num_dst_nodes()], zero_time_feat], dim=1))[b.edges()[1]]
-                    K = self.w_k(torch.cat([b.srcdata['h'][b.num_dst_nodes():], b.edata['f'], time_feat], dim=1))
-                    V = self.w_v(torch.cat([b.srcdata['h'][b.num_dst_nodes():], b.edata['f'], time_feat], dim=1))
+                    if self.fused_kv:
+                        kv_input = torch.cat([b.srcdata['h'][b.num_dst_nodes():], b.edata['f'], time_feat], dim=1)
+                        # Keep separate parameters so both paths use the same checkpoints and optimizer layout.
+                        kv_weight = torch.cat([self.w_k.weight, self.w_v.weight], dim=0)
+                        kv_bias = torch.cat([self.w_k.bias, self.w_v.bias], dim=0)
+                        K, V = torch.nn.functional.linear(kv_input, kv_weight, kv_bias).split(self.dim_out, dim=1)
+                    else:
+                        K = self.w_k(torch.cat([b.srcdata['h'][b.num_dst_nodes():], b.edata['f'], time_feat], dim=1))
+                        V = self.w_v(torch.cat([b.srcdata['h'][b.num_dst_nodes():], b.edata['f'], time_feat], dim=1))
             Q = torch.reshape(Q, (Q.shape[0], self.num_head, -1))
             K = torch.reshape(K, (K.shape[0], self.num_head, -1))
             V = torch.reshape(V, (V.shape[0], self.num_head, -1))

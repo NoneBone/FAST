@@ -6,6 +6,7 @@ build/
 __pycache__/
 DATA/
 # EXP_ITERATION/
+docs/noise/
 
 # Model and interval files
 models/
