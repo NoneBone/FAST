@@ -6,6 +6,24 @@ from sampler_core import ParallelSampler
 
 cacheT = nvtxTimeTable()
 
+class PinnedTransferBuffer:
+    def __init__(self):
+        self.tensor = None
+        self.copied = torch.cuda.Event()
+
+    def reserve(self, shape, dtype):
+        if self.tensor is not None:
+            # The host may overwrite the staging buffer only once its previous copy finishes.
+            self.copied.synchronize()
+        if self.tensor is None or self.tensor.shape[0] < shape[0]:
+            self.tensor = torch.empty(shape, dtype=dtype, pin_memory=True)
+        return self.tensor[:shape[0]]
+
+    def upload(self, host_tensor, device):
+        result = host_tensor.to(device, non_blocking=True)
+        self.copied.record(torch.cuda.current_stream(device))
+        return result
+
 def set_seed(seed):
     random.seed(seed)
     np.random.seed(seed)
@@ -99,6 +117,11 @@ class subGraphCacheConfig:
 
         self.cacheFeats_node = None
         self.cacheFeats_edge = None
+        self.host_cache_lookup = getattr(args, 'host_cache_fetch', False)
+        if self.host_cache_lookup:
+            self.host_cache_rows = None
+            self.index_staging = PinnedTransferBuffer()
+            self.feature_staging = [PinnedTransferBuffer(), PinnedTransferBuffer()]
 
         self.uniqueCPUFlag = False
         self.slimEdgeFlag = False
@@ -257,6 +280,77 @@ class subGraphCacheConfig:
             self.gpu_flag_edge.fill_(False)
         self.gpu_flag_node[fetch_nid] = True
         self.gpu_flag_edge[fetch_eid] = True
+
+        if self.host_cache_lookup:
+            self.host_cache_rows = []
+            for size, ids in ((self.node_num, fetch_nid), (self.edge_num, fetch_eid)):
+                rows = np.full(size, -1, dtype=np.int32)
+                rows[ids.numpy()] = np.arange(ids.numel(), dtype=np.int32)
+                self.host_cache_rows.append(rows)
+
+    def fetch_partial_cache(self, input_feats, blocks):
+        # CT already provides the unique edge IDs and the expansion indices on the CPU.
+        node_ids = blocks[-1].nodes()
+        if self.cacheFeats_node.size(0) == self.node_num:
+            requests = [(0, node_ids, None)]
+        else:
+            unique_nodes, node_inverse = np.unique(node_ids, return_inverse=True)
+            requests = [(0, unique_nodes, node_inverse)]
+        requests.extend((1, block.uniE(), block.invE()) for block in blocks)
+
+        indices = []
+        misses = [[], []]
+        plans = []
+        for kind, ids, inverse in requests:
+            cache_rows = self.host_cache_rows[kind][ids]
+            miss_mask = cache_rows < 0
+            if not miss_mask.any():
+                gather_rows = cache_rows if inverse is None else cache_rows[inverse]
+                indices.append(gather_rows)
+                plans.append((kind, 0, 0, gather_rows.size))
+                continue
+
+            hit_rows = cache_rows[~miss_mask]
+            miss_ids = ids[miss_mask]
+            order = np.empty(ids.size, dtype=np.int32)
+            order[~miss_mask] = np.arange(hit_rows.size, dtype=np.int32)
+            order[miss_mask] = np.arange(hit_rows.size, ids.size, dtype=np.int32)
+            gather_rows = order if inverse is None else order[inverse]
+            indices.extend((hit_rows, gather_rows))
+            misses[kind].append(miss_ids)
+            plans.append((kind, hit_rows.size, miss_ids.size, gather_rows.size))
+
+        host_indices = self.index_staging.reserve((sum(ids.size for ids in indices),), torch.int32)
+        np.concatenate(indices, out=host_indices.numpy())
+        device_indices = self.index_staging.upload(host_indices, self.devID)
+
+        device_misses = [None, None]
+        for kind, ids in enumerate(misses):
+            if ids:
+                miss_ids = torch.from_numpy(np.concatenate(ids))
+                source = input_feats[kind]
+                staging = self.feature_staging[kind]
+                host_rows = staging.reserve((miss_ids.numel(), source.size(1)), source.dtype)
+                torch.index_select(source, 0, miss_ids, out=host_rows)
+                device_misses[kind] = staging.upload(host_rows, self.devID)
+
+        cached = (self.cacheFeats_node, self.cacheFeats_edge)
+        index_offset = 0
+        miss_offsets = [0, 0]
+        features = []
+        for kind, hit_count, miss_count, gather_count in plans:
+            rows = cached[kind]
+            if miss_count:
+                hit_ids = device_indices[index_offset:index_offset + hit_count]
+                index_offset += hit_count
+                miss_offset = miss_offsets[kind]
+                miss_rows = device_misses[kind][miss_offset:miss_offset + miss_count]
+                miss_offsets[kind] += miss_count
+                rows = torch.cat((rows.index_select(0, hit_ids), miss_rows)) if hit_count else miss_rows
+            gather_ids = device_indices[index_offset:index_offset + gather_count]
+            index_offset += gather_count
+            features.append(rows.index_select(0, gather_ids))
+        return features
 
     def trans2Device(self, dstFeat, srcFeat, sample_3ID_t, csrData=None):
         '''

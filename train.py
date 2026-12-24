@@ -25,6 +25,7 @@ parser.add_argument('--fast_esm', type=int, default=1, help='the technique in fa
 parser.add_argument('--fast_agg', type=int, default=1, help='the technique in fast aggegrate.')
 parser.add_argument('--fused_kv', action='store_true', help='merge key and value projections in full-feature temporal attention')
 parser.add_argument('--fused_adam', action='store_true', help='use PyTorch fused CUDA Adam')
+parser.add_argument('--host_cache_fetch', action='store_true', help='pack partial-cache feature transfers on the CPU for two-layer TGAT')
 parser.add_argument('--tqdm_on', type=int, default=1, help='open the tqdm for better visualization of training process')
 # deperated
 parser.add_argument('--config', type=str,default='', help='(deperated) config by model_name and neighbor_num')
@@ -98,6 +99,14 @@ print("Sum: {:.4f} GB, node: {:.4f} GB, edge: {:.4f} GB".format((allnodeFeatSize
 # model config
 sample_param, memory_param, gnn_param, train_param = parse_config(args.config)
 sample_param['neighbor'] = args.neighbor_num
+if args.host_cache_fetch and not (
+    args.cache_method and 0 < args.cache_ratio < 1 and args.slim_trans == 2 and args.csr_out
+    and memory_param['type'] == 'none' and gnn_param['arch'] == 'transformer_attention'
+    and sample_param['history'] == 1 and sample_param['layer'] == gnn_param['layer'] == 2
+    and not train_param.get('combine_neighs')
+    and all(feat is not None and feat.device.type == 'cpu' and feat.dtype == torch.float32 for feat in rawFeats)
+):
+    parser.error("--host_cache_fetch requires a partial cache with CT and two-layer TGAT with CPU float32 features")
 train_edge_end = df[df['ext_roll'].gt(0)].index[0]
 val_edge_end = df[df['ext_roll'].gt(1)].index[0]
 CSR_CONFIG = [1,1,1] if args.csr_out and args.cache_ratio!=1 else []
@@ -275,6 +284,8 @@ for e in range(args.epochNum):
         if e == 0:
             cacheConfig = subGraphCacheConfig(args, args.data, args.cache_ratio, args.slim_trans, args.cache_method)
             args.cache_ratio = cacheConfig.init_cache(rawFeats)
+            if args.host_cache_fetch and cacheConfig.host_cache_rows is None:
+                raise RuntimeError("--host_cache_fetch requires an active partial feature cache")
 
     group_key = group_indexes[random.randint(0, len(group_indexes) - 1)]
     grouped = df[:train_edge_end].groupby(group_key)
@@ -352,10 +363,13 @@ for e in range(args.epochNum):
                 mfgs = to_dgl_blocks(ret, sample_param['history'])
             else:
                 mfgs = node_to_dgl_blocks(root_nodes, ts)
-            dstFeat=[]
-            sample_id_t, ctData = mfgs_fetch(ret, mfgs, sample_param['history'], sample_param['layer'], 1 if cacheConfig.slimEdgeFlag!=0 and cacheConfig.cache_ratio==0 else 0) 
-            for i in range(sample_param['history']):
-                dstFeat.append(cacheConfig.trans2Device(None, rawFeats, sample_id_t[i], ctData[i] if len(ctData)>0 else None))
+            if args.host_cache_fetch:
+                dstFeat = [cacheConfig.fetch_partial_cache(rawFeats, ret)]
+            else:
+                dstFeat=[]
+                sample_id_t, ctData = mfgs_fetch(ret, mfgs, sample_param['history'], sample_param['layer'], 1 if cacheConfig.slimEdgeFlag!=0 and cacheConfig.cache_ratio==0 else 0)
+                for i in range(sample_param['history']):
+                    dstFeat.append(cacheConfig.trans2Device(None, rawFeats, sample_id_t[i], ctData[i] if len(ctData)>0 else None))
             mfgs = prepare_input_slim_cache(mfgs, dstFeat)
             if mailbox is not None:
                 mailbox.prep_input_mails_sc(mfgs[0],cacheConfig.node_uni_inv)
