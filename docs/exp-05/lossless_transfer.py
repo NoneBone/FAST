@@ -104,18 +104,32 @@ class FeatureTransfer:
         self.events = [torch.cuda.Event(enable_timing=True) for _ in range(3)]
         self.ibp = None
 
+    def deduplicate(self, ids):
+        unique = []
+        for request, inv_buf in zip(ids, self.host_inverse):
+            keys, inverse = torch.unique(request, return_inverse=True)
+            unique.append(keys)
+            inv_buf[:inverse.numel()].copy_(inverse)
+        return unique
+
+    def upload_inverse(self, ids):
+        inverses = []
+        for request, device, host in zip(ids, self.device_inverse, self.host_inverse):
+            count = request.numel()
+            inverses.append(device[:count].copy_(host[:count], non_blocking=True))
+        return inverses
+
+    def expand_rows(self, unique_rows, inverse_indices):
+        output = [buf[:inverse.numel()] for buf, inverse in zip(self.decoded, inverse_indices)]
+        for rows, inverse, out in zip(unique_rows, inverse_indices, output):
+            torch.index_select(rows, 0, inverse, out=out)
+        return output
+
     def run_batch(self, mode, ids):
-        if mode == "ibp":
-            return self.run_ibp(ids)
+        if mode in ("ibp", "etc_ibp"):
+            return self.run_ibp(ids, deduplicate=mode == "etc_ibp")
         start = perf_counter()
-        if mode == "etc":
-            unique = []
-            for request, inv_buf in zip(ids, self.host_inverse):
-                keys, inverse = torch.unique(request, return_inverse=True)
-                unique.append(keys)
-                inv_buf[:inverse.numel()].copy_(inverse)
-        else:
-            unique = ids
+        unique = self.deduplicate(ids) if mode == "etc" else ids
         encode_end = perf_counter()
 
         rows = [buf[:keys.numel()] for buf, keys in zip(self.host_rows, unique)]
@@ -128,18 +142,12 @@ class FeatureTransfer:
         device_rows = [buf[:host.shape[0]] for buf, host in zip(self.device_rows, rows)]
         for device, host in zip(device_rows, rows):
             device.copy_(host, non_blocking=True)
-        inverse_indices = []
-        if mode == "etc":
-            for request, device, host in zip(ids, self.device_inverse, self.host_inverse):
-                count = request.numel()
-                inverse_indices.append(device[:count].copy_(host[:count], non_blocking=True))
+        inverse_indices = self.upload_inverse(ids) if mode == "etc" else []
         h2d_end.record()
 
         output = device_rows
         if mode == "etc":
-            output = [buf[:request.numel()] for buf, request in zip(self.decoded, ids)]
-            for device, inverse, out in zip(device_rows, inverse_indices, output):
-                torch.index_select(device, 0, inverse, out=out)
+            output = self.expand_rows(device_rows, inverse_indices)
             decode_end.record()
         self.events[2 if mode == "etc" else 1].synchronize()
         total_ms = (perf_counter() - start) * 1e3
@@ -151,54 +159,65 @@ class FeatureTransfer:
             total_ms,
         )
         payload = [row.numel() * row.element_size() for row in rows]
-        metadata = sum(inv.numel() * inv.element_size() for inv in inverse_indices)
-        return output, timings, payload, metadata
+        inverse_bytes = sum(inv.numel() * inv.element_size() for inv in inverse_indices)
+        return output, timings, payload, (inverse_bytes, 0)
 
-    def run_ibp(self, ids):
+    def run_ibp(self, ids, *, deduplicate):
         start = perf_counter()
+        keys = self.deduplicate(ids) if deduplicate else ids
+        encode_end = perf_counter()
         packets = [
             stream.gather(self.ibp.pack_rows, request)
-            for stream, request in zip(self.ibp.streams, ids)
+            for stream, request in zip(self.ibp.streams, keys)
         ]
         gather_end = perf_counter()
         h2d_start, h2d_end, decode_end = self.events
         h2d_start.record()
         for stream, (payload, row_ends) in zip(self.ibp.streams, packets):
             stream.upload(payload, row_ends)
+        inverse_indices = self.upload_inverse(ids) if deduplicate else []
         h2d_end.record()
-        output = [buf[:request.numel()] for buf, request in zip(self.decoded, ids)]
+        buffers = self.device_rows if deduplicate else self.decoded
+        output = [buf[:request.numel()] for buf, request in zip(buffers, keys)]
         for stream, rows in zip(self.ibp.streams, output):
             stream.decode(rows)
+        if deduplicate:
+            output = self.expand_rows(output, inverse_indices)
         decode_end.record()
         decode_end.synchronize()
         total_ms = (perf_counter() - start) * 1e3
         timings = (
-            0.0, (gather_end - start) * 1e3, h2d_start.elapsed_time(h2d_end),
+            (encode_end - start) * 1e3 if deduplicate else 0.0,
+            (gather_end - encode_end) * 1e3, h2d_start.elapsed_time(h2d_end),
             h2d_end.elapsed_time(decode_end), total_ms,
         )
         payload = [words.numel() * words.element_size() for words, _ in packets]
-        metadata = sum(ends.numel() * ends.element_size() for _, ends in packets)
-        return output, timings, payload, metadata
+        inverse_bytes = sum(inv.numel() * inv.element_size() for inv in inverse_indices)
+        offset_bytes = sum(ends.numel() * ends.element_size() for _, ends in packets)
+        return output, timings, payload, (inverse_bytes, offset_bytes)
 
     def measure(self, mode, requests):
-        timings, payload, metadata = [], [], 0
+        timings, payload = [], []
+        inverse_bytes, offset_bytes = 0, 0
         for ids in requests:
-            _, batch_times, batch_payload, batch_metadata = self.run_batch(mode, ids)
+            _, batch_times, batch_payload, (batch_inverse, batch_offsets) = self.run_batch(mode, ids)
             timings.append(batch_times)
             payload.append(batch_payload)
-            metadata += batch_metadata
+            inverse_bytes += batch_inverse
+            offset_bytes += batch_offsets
         stats = dict(zip(TIMINGS, np.sum(timings, axis=0).tolist()))
         stats["feature_bytes"] = dict(zip(STREAMS, np.sum(payload, axis=0).tolist()))
-        stats["inverse_bytes"] = metadata if mode == "etc" else 0
-        stats["ibp_offset_bytes"] = metadata if mode == "ibp" else 0
-        stats["h2d_bytes"] = sum(stats["feature_bytes"].values()) + metadata
+        stats["inverse_bytes"] = inverse_bytes
+        stats["ibp_offset_bytes"] = offset_bytes
+        stats["h2d_bytes"] = sum(stats["feature_bytes"].values()) + inverse_bytes + offset_bytes
         return stats
 
     def verify(self, requests, modes):
+        compressed_modes = [mode for mode in modes if mode != "all"]
         for batch, ids in enumerate(requests):
             full, _, _, _ = self.run_batch("all", ids)
             expected = [rows.clone() for rows in full]
-            for mode in modes[1:]:
+            for mode in compressed_modes:
                 decoded, _, _, _ = self.run_batch(mode, ids)
                 for stream, all_rows, decoded_rows in zip(STREAMS, expected, decoded):
                     if not torch.equal(all_rows.view(torch.int32), decoded_rows.view(torch.int32)):
@@ -215,16 +234,32 @@ def benchmark(sampler_type, args, dataset, make_ibp):
     if dataset in REAL_EDGE_DATASETS:
         edges = torch.load(data_dir / "edge_features.pt", map_location="cpu").float()
         nodes = node_features_from_edges(events, edges, node_count)
+        feature_source = "edge_features"
+    elif args.random_features == "id":
+        from id_features import feature_tables
+
+        width = RANDOM_EDGE_WIDTHS[dataset]
+        nodes, edges = feature_tables(
+            node_count, edge_count, width, width, mode="id", seed=args.seed, bits=args.id_bits,
+        )
+        feature_source = "id"
     else:
         rng = torch.Generator().manual_seed(args.seed)
         edges = torch.randn((edge_count, RANDOM_EDGE_WIDTHS[dataset]), generator=rng)
         nodes = torch.randn((node_count, edges.shape[1]), generator=rng)
+        feature_source = "normal"
     transfer = FeatureTransfer((nodes, edges, edges), requests)
     modes = MODES
     if make_ibp is not None:
         print(f"{dataset}: preparing IBP tables", file=sys.stderr, flush=True)
         transfer.ibp = make_ibp(transfer.tables, requests)
         modes = (*modes, "ibp")
+        if args.etc_ibp:
+            modes = (*modes, "etc_ibp")
+        if args.only_etc_ibp:
+            modes = ("etc_ibp",)
+        if args.only_ibp_family:
+            modes = ("ibp", "etc_ibp")
 
     for ids in requests[:10]:
         for mode in modes:
@@ -236,21 +271,35 @@ def benchmark(sampler_type, args, dataset, make_ibp):
         for mode in modes[first:] + modes[:first]:
             print(f"{dataset}: {mode}, repeat {repeat + 1}/{args.repeats}", file=sys.stderr, flush=True)
             runs[mode].append(transfer.measure(mode, requests))
-    print(f"{dataset}: verifying {len(requests)} batches", file=sys.stderr, flush=True)
-    transfer.verify(requests, modes)
+    verification = requests
+    if args.verify_batches is not None and args.verify_batches < len(requests):
+        # Cover the timeline without replaying the entire dataset a second time.
+        indices = np.linspace(0, len(requests) - 1, args.verify_batches, dtype=int)
+        verification = [requests[i] for i in indices]
+    print(f"{dataset}: verifying {len(verification)} batches", file=sys.stderr, flush=True)
+    transfer.verify(verification, modes)
 
+    if "all" in runs:
+        full_h2d_bytes = runs["all"][0]["h2d_bytes"]
+    else:
+        row_bytes = [table.shape[1] * table.element_size() for table in transfer.tables]
+        full_h2d_bytes = sum(
+            ids.numel() * size for batch in requests for ids, size in zip(batch, row_bytes)
+        )
     summaries = {}
     for mode, measurements in runs.items():
         summaries[mode] = {key: median(run[key] for run in measurements) for key in TIMINGS}
         summaries[mode].update({key: value for key, value in measurements[0].items() if key not in TIMINGS})
         summaries[mode]["saved_percent"] = 100 * (
-            1 - summaries[mode]["h2d_bytes"] / runs["all"][0]["h2d_bytes"]
+            1 - summaries[mode]["h2d_bytes"] / full_h2d_bytes
         )
     return {
         "dataset": dataset, "batches": len(requests), "feature_dim": edges.shape[1],
         "batch_size": args.batch_size, "seed": args.seed, "threads": args.threads,
         "gpu": torch.cuda.get_device_name(), "torch": torch.__version__,
-        "verified_batches": len(requests), "median": summaries, "runs": runs,
+        "feature_source": feature_source, "verified_batches": len(verification),
+        "id_bits": args.id_bits if feature_source == "id" else None,
+        "median": summaries, "runs": runs, "all_reference_h2d_bytes": full_h2d_bytes,
         "ibp_setup": transfer.ibp.summary() if transfer.ibp is not None else None,
     }
 
@@ -267,19 +316,35 @@ def main():
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--max-batches", type=int, help="only replay the first N training batches")
+    parser.add_argument("--verify-batches", type=int, help="verify N batches spaced across the replay (default: all)")
+    parser.add_argument("--random-features", choices=("normal", "id"), default="normal",
+                        help="feature generator for LASTFM and WIKITALK")
+    parser.add_argument("--id-bits", type=int, default=5, metavar="B",
+                        help="random bits for ID-generated features (default: %(default)s)")
     parser.add_argument("--ibp", action="store_true", help="include the upstream IBP codec")
+    combined = parser.add_mutually_exclusive_group()
+    combined.add_argument("--etc-ibp", action="store_true", help="include IBP and ETC followed by IBP")
+    combined.add_argument("--only-etc-ibp", action="store_true", help="only time ETC followed by IBP")
+    combined.add_argument("--only-ibp-family", action="store_true", help="only time IBP and ETC followed by IBP")
     args = parser.parse_args()
     if min(args.batch_size, args.threads, args.repeats) < 1 or (
         args.max_batches is not None and args.max_batches < 1
+    ) or (
+        args.verify_batches is not None and args.verify_batches < 1
     ):
-        parser.error("batch size, threads, repeats and max batches must be positive")
+        parser.error("batch size, threads, repeats and batch limits must be positive")
     if not torch.cuda.is_available():
         parser.error("CUDA is required for the H2D benchmark")
-    if args.ibp:
+    if not 1 <= args.id_bits <= 25:
+        parser.error("--id-bits must be between 1 and 25")
+    use_ibp = args.ibp or args.etc_ibp or args.only_etc_ibp or args.only_ibp_family
+    if use_ibp:
         try:
             from ibp_transfer import IBPTransfer
         except ImportError as error:
             parser.error(f"IBP requires the upstream ibp extension and Triton ({error})")
+    if args.random_features == "id":
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "exp-06"))
     torch.set_num_threads(args.threads)
 
     with TemporaryDirectory(prefix="fast-lossless-") as build_dir:
@@ -287,7 +352,7 @@ def main():
             build_dir, "sampler_core", FAST_DIR / "getSamplerCore" / "sampler_core.cpp", "-fopenmp",
         ).ParallelSampler
         make_ibp = None
-        if args.ibp:
+        if use_ibp:
             ibp_pack = load_extension(build_dir, "ibp_pack", Path(__file__).with_name("ibp_pack.cpp"))
             make_ibp = partial(IBPTransfer, ibp_pack.pack_rows)
         for dataset in args.data:

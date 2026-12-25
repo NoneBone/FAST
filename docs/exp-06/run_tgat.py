@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 
 import numpy as np
 
-from id_features import feature_tables
+from id_features import DEFAULT_BITS, feature_tables
 
 
 FAST_DIR = Path(__file__).resolve().parents[2]
@@ -19,9 +19,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("uniform", "id"))
     parser.add_argument("--epochs", type=int, default=10)
+    parser.add_argument("--bits", type=int, default=DEFAULT_BITS, metavar="B")
     args = parser.parse_args()
     if args.epochs < 1:
         parser.error("--epochs must be positive")
+    if not 1 <= args.bits <= 25:
+        parser.error("--bits must be between 1 and 25")
 
     sys.path[:0] = [str(FAST_DIR / "getFastAgg/build/esm-local"), str(FAST_DIR)]
     import utils
@@ -30,7 +33,9 @@ def main():
         with np.load(Path("DATA") / dataset / "ext_full.npz") as graph:
             node_count = len(graph["indptr"]) - 1
             edge_count = int(graph["eid"].max()) + 1
-        return feature_tables(node_count, edge_count, node_width, edge_width, mode=args.mode)
+        return feature_tables(
+            node_count, edge_count, node_width, edge_width, mode=args.mode, bits=args.bits,
+        )
 
     original_load = utils.load_feat
     original_argv = sys.argv
@@ -60,6 +65,7 @@ def main():
         utils.load_feat = load_lastfm
         try:
             os.chdir(work)
+            print(f"Feature mode: {args.mode}" + (f", random bits: {args.bits}" if args.mode == "id" else ""))
             runpy.run_path(str(train), run_name="__main__")
         finally:
             os.chdir(original_dir)

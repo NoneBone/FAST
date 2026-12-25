@@ -6,6 +6,7 @@ import triton.language as tl
 
 
 STREAMS = {"node": 0x243F6A88, "edge": 0x85A308D3}
+DEFAULT_BITS = 4
 
 
 @triton.jit
@@ -17,7 +18,7 @@ def mix32(value):
 
 
 @triton.jit
-def fill_features(ids, out, count, width: tl.constexpr, key: tl.constexpr,
+def fill_features(ids, out, count, width: tl.constexpr, key: tl.constexpr, random_bits: tl.constexpr,
                   tile_rows: tl.constexpr, tile_cols: tl.constexpr):
     row = tl.program_id(0) * tile_rows + tl.arange(0, tile_rows)
     col = tl.program_id(1) * tile_cols + tl.arange(0, tile_cols)
@@ -26,17 +27,20 @@ def fill_features(ids, out, count, width: tl.constexpr, key: tl.constexpr,
     row_key = mix32(index.to(tl.uint32) ^ mix32(high ^ tl.full((1,), key, tl.uint32)))
     counter = col.to(tl.uint32) * tl.full((1,), 0x9E3779B9, tl.uint32)
     bits = mix32(row_key[:, None] + counter[None, :])
-    value = ((bits >> 16).to(tl.int32) - 32768).to(tl.float32) * (1.0 / 32768)
+    center: tl.constexpr = 1 << (random_bits - 1)
+    value = ((bits >> (32 - random_bits)).to(tl.int32) - center).to(tl.float32) * (1.0 / center)
     offset = row[:, None].to(tl.int64) * width + col[None, :]
     tl.store(out + offset, value, (row[:, None] < count) & (col[None, :] < width))
 
 
-def generate_features(ids, width, *, kind, seed=42, out=None):
-    """Return contiguous FP32 rows for a 1D CUDA tensor of nonnegative IDs."""
+def generate_features(ids, width, *, kind, seed=42, bits=DEFAULT_BITS, out=None):
+    """Return contiguous FP32 rows from a grid of 2**bits exactly representable values."""
     if ids.ndim != 1 or ids.dtype not in (torch.int32, torch.int64) or not ids.is_cuda:
         raise ValueError("ids must be a 1D CUDA int32 or int64 tensor")
     if width < 1:
         raise ValueError("width must be positive")
+    if not isinstance(bits, int) or not 1 <= bits <= 25:
+        raise ValueError("bits must be an integer from 1 to 25")
     if kind not in STREAMS:
         raise ValueError("kind must be 'node' or 'edge'")
     shape = (ids.numel(), width)
@@ -49,12 +53,13 @@ def generate_features(ids, width, *, kind, seed=42, out=None):
         tile_rows = 512 // tile_cols
         key = (seed & 0xFFFFFFFF) ^ STREAMS[kind]
         fill_features[(triton.cdiv(ids.numel(), tile_rows), triton.cdiv(width, tile_cols))](
-            ids.contiguous(), out, ids.numel(), width, key, tile_rows, tile_cols,
+            ids.contiguous(), out, ids.numel(), width, key, bits, tile_rows, tile_cols,
         )
     return out
 
 
-def feature_tables(node_count, edge_count, node_width, edge_width, *, mode, seed=42):
+def feature_tables(node_count, edge_count, node_width, edge_width, *, mode, seed=42,
+                   bits=DEFAULT_BITS):
     """Materialize host feature tables for training and matched transfer tests."""
     if mode == "uniform":
         rng = torch.Generator(device="cpu").manual_seed(seed)
@@ -66,6 +71,6 @@ def feature_tables(node_count, edge_count, node_width, edge_width, *, mode, seed
         raise ValueError("mode must be 'uniform' or 'id'")
     return tuple(
         generate_features(torch.arange(count, dtype=torch.int32, device="cuda"), width,
-                          kind=kind, seed=seed).cpu()
+                          kind=kind, seed=seed, bits=bits).cpu()
         for kind, count, width in (("node", node_count, node_width), ("edge", edge_count, edge_width))
     )
