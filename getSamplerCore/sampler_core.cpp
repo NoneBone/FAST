@@ -1,4 +1,7 @@
+#include <algorithm>
+#include <cstdint>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <cstdlib>
 #include <random>
@@ -28,6 +31,9 @@ typedef float TimeStampType;
 #define CNT_OR_INV COMMON
 #define EDGE_INV 0
 #define NODE_CNT (EDGE_INV ^ 1)
+#ifndef TGAT_DENSE_EID
+#define TGAT_DENSE_EID 1
+#endif
 class TemporalGraphBlock
 {
     public:
@@ -66,6 +72,70 @@ class TemporalGraphBlock
 
 class ParallelSampler
 {
+    struct alignas(64) ThreadScratch {
+        std::vector<NodeIDType> row, col, nodes;
+        std::vector<EdgeIDType> eid;
+        std::vector<TimeStampType> ts, dts;
+        int root_count = 0;
+
+        void prepare(size_t capacity) {
+            row.clear();
+            col.clear();
+            nodes.clear();
+            eid.clear();
+            ts.clear();
+            dts.clear();
+            root_count = 0;
+            row.reserve(capacity);
+            col.reserve(capacity);
+            nodes.reserve(capacity);
+            eid.reserve(capacity);
+            ts.reserve(capacity);
+            dts.reserve(capacity);
+        }
+    };
+    std::vector<ThreadScratch> thread_scratch;
+
+#if UNI_FLAG && TGAT_DENSE_EID
+    struct EdgeEntry {
+        uint32_t generation = 0;
+        EdgeIDType index = 0;
+    };
+    std::vector<EdgeEntry> edge_table;
+    uint32_t edge_generation = 0;
+
+    void prepare_edge_table() {
+        if (eid.empty()) return;
+        const auto bounds = std::minmax_element(eid.begin(), eid.end());
+        if (*bounds.first < 0) return;
+        const auto slots = static_cast<size_t>(*bounds.second) + 1;
+        constexpr size_t max_table_bytes = 16 * 1024 * 1024;
+        if (slots <= max_table_bytes / sizeof(EdgeEntry) && slots <= 2 * eid.size()) {
+            edge_table.resize(slots);
+        }
+    }
+
+    void deduplicate_dense(TemporalGraphBlock &block) {
+        if (++edge_generation == 0) {
+            std::fill(edge_table.begin(), edge_table.end(), EdgeEntry{});
+            edge_generation = 1;
+        }
+        for (size_t i = 0; i < block.eid.size(); ++i) {
+            const auto edge = block.eid[i];
+            auto &entry = edge_table[edge];
+            if (entry.generation != edge_generation) {
+                entry.generation = edge_generation;
+                entry.index = static_cast<EdgeIDType>(block.uniE.size());
+                block.uniE.push_back(edge);
+            }
+#if INV_FLAG
+            block.invE[i] = entry.index;
+#endif
+        }
+    }
+#endif
+
+
     public:
         std::vector<EdgeIDType> indptr;
         std::vector<EdgeIDType> indices;
@@ -84,7 +154,7 @@ class ParallelSampler
         TimeStampType window_duration;
         std::vector<std::vector<std::vector<EdgeIDType>::size_type>> ts_ptr;
         omp_lock_t *ts_ptr_lock;
-        std::vector<TemporalGraphBlock> ret;
+        std::vector<std::shared_ptr<TemporalGraphBlock>> ret;
 
         ParallelSampler(std::vector<EdgeIDType> &_indptr, std::vector<EdgeIDType> &_indices,
                         std::vector<EdgeIDType> &_eid, std::vector<TimeStampType> &_ts,
@@ -98,6 +168,10 @@ class ParallelSampler
         {
             omp_set_num_threads(num_thread_per_worker * num_workers);
             num_threads = num_thread_per_worker * num_workers;
+            thread_scratch.resize(num_threads);
+#if UNI_FLAG && TGAT_DENSE_EID
+            prepare_edge_table();
+#endif
             num_nodes = indptr.size() - 1;
             num_edges = indices.size();
             ts_ptr_lock = (omp_lock_t *)malloc(num_nodes * sizeof(omp_lock_t)); 
@@ -156,51 +230,31 @@ class ParallelSampler
             }
         }
 
-        inline void add_neighbor(std::vector<NodeIDType> *_row, std::vector<NodeIDType> *_col,
-                                 std::vector<EdgeIDType> *_eid, std::vector<TimeStampType> *_ts,
-                                 std::vector<TimeStampType> *_dts, std::vector<NodeIDType> *_nodes, 
-                                 EdgeIDType &k, TimeStampType &src_ts, int &row_id)
+        inline void add_neighbor(ThreadScratch &scratch, EdgeIDType edge,
+                                 TimeStampType root_time)
         {
-            _row->push_back(row_id);
-            _col->push_back(_nodes->size());
-            _eid->push_back(eid[k]);
-            if (prop_time)
-                _ts->push_back(src_ts);
-            else
-                _ts->push_back(ts[k]);
-            _dts->push_back(src_ts - ts[k]);
-            _nodes->push_back(indices[k]);
-            // _row.push_back(0);
-            // _col.push_back(0);
-            // _eid.push_back(0);
-            // if (prop_time)
-            //     _ts.push_back(src_ts);
-            // else
-            //     _ts.push_back(10000);
-            // _nodes.push_back(100);
+            scratch.row.push_back(scratch.root_count);
+            scratch.col.push_back(scratch.nodes.size());
+            scratch.eid.push_back(eid[edge]);
+            scratch.ts.push_back(prop_time ? root_time : ts[edge]);
+            scratch.dts.push_back(root_time - ts[edge]);
+            scratch.nodes.push_back(indices[edge]);
         }
         int64_t opt_hash_s(int32_t s) {
             return static_cast<int64_t>(s);
         }
-inline void combine_coo(TemporalGraphBlock &_ret, 
-                std::vector<NodeIDType> **_row,
-                std::vector<NodeIDType> **_col, 
-                std::vector<EdgeIDType> **_eid, 
-                std::vector<TimeStampType> **_ts, 
-                std::vector<TimeStampType> **_dts,
-                std::vector<NodeIDType> **_nodes,
-                std::vector<int> &_out_nodes)
+inline void combine_coo(TemporalGraphBlock &_ret, int active_threads)
 {
     std::vector<EdgeIDType> cum_row, cum_col;
-    cum_row.reserve(num_threads + 1);
-    cum_col.reserve(num_threads + 1);
+    cum_row.reserve(active_threads + 1);
+    cum_col.reserve(active_threads + 1);
     cum_row.push_back(0);
     cum_col.push_back(0);
     
-    for (int tid = 0; tid < num_threads; tid++)
+    for (int tid = 0; tid < active_threads; tid++)
     {
-        cum_row.push_back(cum_row.back() + _out_nodes[tid]);
-        cum_col.push_back(cum_col.back() + _col[tid]->size());
+        cum_row.push_back(cum_row.back() + thread_scratch[tid].root_count);
+        cum_col.push_back(cum_col.back() + thread_scratch[tid].col.size());
     }
     
     int num_root_nodes = _ret.nodes.size();// 6000
@@ -220,43 +274,28 @@ inline void combine_coo(TemporalGraphBlock &_ret,
     _ret.dts.resize(total_edges + num_root_nodes);
     _ret.nodes.resize(total_edges + num_root_nodes);
     
-#if UNI_FLAG
-#if INV_FLAG
-    std::vector<int32_t> inv_idx(total_edges, -1);
-#endif
-    std::vector<std::unordered_map<EdgeIDType, ssize_t>> local_key2idx(num_threads);
-    std::vector<std::vector<EdgeIDType>> local_uniq_eid(num_threads);
-    
-    std::vector<EdgeIDType> all_eids;
-    all_eids.reserve(total_edges);
-#endif
-
 #if CNT_OR_INV
     #if EDGE_INV
 
     std::vector<NodeIDType> cntE_vec;
     cntE_vec.reserve(total_edges);
     # else
-    std::vector<int> row_counts;
-    std::vector<NodeIDType> unique_rows;
-    std::vector<int> cntE_vec;
-
-    row_counts.reserve(total_edges);
-    unique_rows.reserve(total_edges);
-    cntE_vec.reserve(total_edges + 1);
+    std::vector<NodeIDType> cntE_vec;
+    cntE_vec.reserve(std::min(static_cast<size_t>(total_edges),
+                              static_cast<size_t>(cum_row.back())) + 1);
     cntE_vec.push_back(0);
     # endif
 #endif
     
 #pragma omp parallel for schedule(static, 1)
-    for (int tid = 0; tid < num_threads; tid++)
+    for (int tid = 0; tid < active_threads; tid++)
     {
-        auto* src_row = _row[tid]->data();
-        auto* src_col = _col[tid]->data();
-        auto* src_eid = _eid[tid]->data();
-        auto* src_ts = _ts[tid]->data();
-        auto* src_dts = _dts[tid]->data();
-        auto* src_nodes = _nodes[tid]->data();
+        auto* src_row = thread_scratch[tid].row.data();
+        auto* src_col = thread_scratch[tid].col.data();
+        auto* src_eid = thread_scratch[tid].eid.data();
+        auto* src_ts = thread_scratch[tid].ts.data();
+        auto* src_dts = thread_scratch[tid].dts.data();
+        auto* src_nodes = thread_scratch[tid].nodes.data();
         
         auto* dst_row = _ret.row.data() + cum_col[tid];
         auto* dst_col = _ret.col.data() + cum_col[tid];
@@ -265,7 +304,7 @@ inline void combine_coo(TemporalGraphBlock &_ret,
         auto* dst_dts = _ret.dts.data() + cum_col[tid] + num_root_nodes;
         auto* dst_nodes = _ret.nodes.data() + cum_col[tid] + num_root_nodes;
         
-        size_t local_size = _col[tid]->size();
+        size_t local_size = thread_scratch[tid].col.size();
         
         NodeIDType row_offset = cum_row[tid];
         NodeIDType col_offset = cum_col[tid] + num_root_nodes;
@@ -276,42 +315,12 @@ inline void combine_coo(TemporalGraphBlock &_ret,
             dst_eid[i] = src_eid[i];
         }
         
-        size_t data_size = _ts[tid]->size();
+        size_t data_size = thread_scratch[tid].ts.size();
         for (size_t i = 0; i < data_size; ++i) {
             dst_ts[i] = src_ts[i];
             dst_dts[i] = src_dts[i];
             dst_nodes[i] = src_nodes[i];
         }
-                
-        #if UNI_FLAG
-                if(_ret.uniFlag) {
-                    local_key2idx[tid].reserve(local_size);
-                    local_uniq_eid[tid].reserve(local_size);
-                    
-                    auto &local_map = local_key2idx[tid];
-                    auto &local_vec = local_uniq_eid[tid];
-                    
-                    std::vector<EdgeIDType> thread_eids;
-                    thread_eids.reserve(local_size);
-                    for (size_t i = 0; i < local_size; ++i) {
-                        thread_eids.push_back(src_eid[i]);
-                    }
-                    
-        #pragma omp critical(all_eids_append)
-                    {
-                        all_eids.insert(all_eids.end(), 
-                                    thread_eids.begin(), thread_eids.end());
-                    }
-                    for (size_t i = 0; i < local_size; i++) {
-                        EdgeIDType eid_val = src_eid[i];
-                        auto iter = local_map.find(eid_val);
-                        if (iter == local_map.end()) {
-                            local_map[eid_val] = local_vec.size();
-                            local_vec.push_back(eid_val);
-                        }
-                    }
-                }
-        #endif
                 
         #if CNT_OR_INV && EDGE_INV
                 if (local_size > 0) {
@@ -339,12 +348,6 @@ inline void combine_coo(TemporalGraphBlock &_ret,
                 }
         #endif
                 
-                delete _row[tid];
-                delete _col[tid];
-                delete _eid[tid];
-                delete _ts[tid];
-                delete _dts[tid];
-                delete _nodes[tid];
             }
 
         #if CNT_OR_INV
@@ -382,72 +385,45 @@ inline void combine_coo(TemporalGraphBlock &_ret,
                 _ret.cntE = std::move(global_cntE);
             #else
             if (total_edges > 0) {
-                const NodeIDType* row_data = _ret.row.data();
-                
-                NodeIDType current_row = row_data[0];
-                int count = 1;
-                int cum_sum = 0;
-                
-                for (size_t i = 1; i < total_edges; i++) {
-                    if (row_data[i] == current_row) {
-                        count++;
-                    } else {
-                        row_counts.push_back(count);
-                        unique_rows.push_back(current_row);
-                        cum_sum += count;
-                        cntE_vec.push_back(cum_sum);
-                        
-                        current_row = row_data[i];
-                        count = 1;
+                for (size_t i = 1; i < total_edges; ++i) {
+                    if (_ret.row[i] != _ret.row[i - 1]) {
+                        cntE_vec.push_back(static_cast<NodeIDType>(i));
                     }
                 }
-                row_counts.push_back(count);
-                unique_rows.push_back(current_row);
-                cum_sum += count;
-                cntE_vec.push_back(cum_sum);
-                
+                cntE_vec.push_back(static_cast<NodeIDType>(total_edges));
+
                 _ret.cntE = std::move(cntE_vec);
             #endif
             }
         #endif
             
         #if UNI_FLAG
-            if(_ret.uniFlag) {
-                // deduplication
-                std::unordered_map<EdgeIDType, ssize_t> global_eid_map;
-                std::vector<EdgeIDType> global_uniq_eid;
-                
-                global_eid_map.reserve(all_eids.size());
-                global_uniq_eid.reserve(all_eids.size());
-                
-                for (size_t i = 0; i < all_eids.size(); i++) {
-                    EdgeIDType eid_val = all_eids[i];
-                    auto iter = global_eid_map.find(eid_val);
-                    if (iter == global_eid_map.end()) {
-                        ssize_t new_index = global_uniq_eid.size();
-                        global_eid_map[eid_val] = new_index;
-                        global_uniq_eid.push_back(eid_val);
+            if (_ret.uniFlag) {
+                _ret.uniE.reserve(total_edges);
+#if INV_FLAG
+                _ret.invE.resize(total_edges);
+#endif
+#if TGAT_DENSE_EID
+                if (!edge_table.empty()) {
+                    deduplicate_dense(_ret);
+                } else
+#endif
+                {
+                    std::unordered_map<EdgeIDType, EdgeIDType> eid_to_index;
+                    eid_to_index.reserve(total_edges);
+                    // Assign inverse indices in the same pass as deduplication.
+                    for (size_t i = 0; i < total_edges; ++i) {
+                        const auto eid = _ret.eid[i];
+                        const auto entry = eid_to_index.try_emplace(
+                            eid, static_cast<EdgeIDType>(_ret.uniE.size()));
+                        if (entry.second) {
+                            _ret.uniE.push_back(eid);
+                        }
+#if INV_FLAG
+                        _ret.invE[i] = entry.first->second;
+#endif
                     }
                 }
-                
-        #if INV_FLAG
-                // inv_idx
-                const EdgeIDType* eid_data = _ret.eid.data();
-                int32_t* inv_data = inv_idx.data();
-                
-                for (size_t i = 0; i < total_edges; i++) {
-                    auto it = global_eid_map.find(eid_data[i]);
-                    if (it != global_eid_map.end()) {
-                        inv_data[i] = static_cast<int32_t>(it->second);
-                    }
-                }
-        #endif
-
-                _ret.uniE = std::move(global_uniq_eid);
-                
-        #if INV_FLAG
-                _ret.invE = std::move(inv_idx);
-        #endif
             }
         #endif
             
@@ -468,52 +444,39 @@ inline void combine_coo(TemporalGraphBlock &_ret,
             }
             else {
                 // add a else to initialize them, fix recent-sample-segmentFault in py3.10
-                root_nodes = &(ret[ret.size() - 1 - num_history].nodes);
-                root_ts = &(ret[ret.size() - 1 - num_history].ts);
+                root_nodes = &(ret[ret.size() - 1 - num_history]->nodes);
+                root_ts = &(ret[ret.size() - 1 - num_history]->ts);
             }
             double t_ptr_s = omp_get_wtime();
             if (use_ptr)
                 update_ts_ptr(num_history, *root_nodes, *root_ts, 0);
-            ret[0].ptr_time += omp_get_wtime() - t_ptr_s;
+            ret[0]->ptr_time += omp_get_wtime() - t_ptr_s;
             for (int i = 0; i < num_history; i++)
             {
                 if (!from_root)
                 {
-                    root_nodes = &(ret[ret.size() - 1 - i - num_history].nodes);
-                    root_ts = &(ret[ret.size() - 1 - i - num_history].ts);
+                    root_nodes = &(ret[ret.size() - 1 - i - num_history]->nodes);
+                    root_ts = &(ret[ret.size() - 1 - i - num_history]->ts);
                 }
                 TimeStampType offset = -i * window_duration;
                 t_ptr_s = omp_get_wtime();
                 if ((use_ptr) && (std::abs(window_duration) > 1e-7f))
                     update_ts_ptr(num_history - 1 - i, *root_nodes, *root_ts, offset - window_duration);
-                ret[0].ptr_time += omp_get_wtime() - t_ptr_s;
-                std::vector<NodeIDType> *_row[num_threads];
-                std::vector<NodeIDType> *_col[num_threads];
-                std::vector<EdgeIDType> *_eid[num_threads];
-                std::vector<TimeStampType> *_ts[num_threads];
-                std::vector<TimeStampType> *_dts[num_threads];
-                std::vector<NodeIDType> *_nodes[num_threads];
-                std::vector<int> _out_node(num_threads, 0);
-                int reserve_capacity = int(ceil((*root_nodes).size() / num_threads)) * neighs;
-#pragma omp parallel
-            {
-                    int tid = omp_get_thread_num();
+                ret[0]->ptr_time += omp_get_wtime() - t_ptr_s;
+                int active_threads = 0;
+#pragma omp parallel num_threads(num_threads)
+                {
+                    const int tid = omp_get_thread_num();
+                    const int team_size = omp_get_num_threads();
+                    if (tid == 0) active_threads = team_size;
+                    const size_t root_count = root_nodes->size();
+                    const size_t chunk = std::max<size_t>(1, (root_count + team_size - 1) / team_size);
+                    const size_t first = std::min(root_count, tid * chunk);
+                    const size_t count = std::min(chunk, root_count - first);
+                    auto &scratch = thread_scratch[tid];
+                    scratch.prepare(count * static_cast<size_t>(std::max(0, neighs)));
                     unsigned int loc_seed = tid;
-                    _row[tid] = new std::vector<NodeIDType>;
-                    _col[tid] = new std::vector<NodeIDType>;
-                    _eid[tid] = new std::vector<EdgeIDType>;
-                    _ts[tid] = new std::vector<TimeStampType>;
-                    _dts[tid] = new std::vector<TimeStampType>;
-                    _nodes[tid] = new std::vector<NodeIDType>;
-                    _row[tid]->reserve(reserve_capacity);
-                    _col[tid]->reserve(reserve_capacity);
-                    _eid[tid]->reserve(reserve_capacity);
-                    _ts[tid]->reserve(reserve_capacity);
-                    _dts[tid]->reserve(reserve_capacity);
-                    _nodes[tid]->reserve(reserve_capacity);
-// #pragma omp critical
-//                     std::cout<<tid<<" sampling: "<<root_nodes->size()<<" "<<int(ceil((*root_nodes).size() / num_threads))<<std::endl;
-#pragma omp for schedule(static, int(ceil(static_cast<float>((*root_nodes).size()) / num_threads)))// static 500
+#pragma omp for schedule(static, chunk)
                     for (std::vector<NodeIDType>::size_type j = 0; j < (*root_nodes).size(); j++)
                     {
                         NodeIDType n = (*root_nodes)[j];
@@ -548,7 +511,7 @@ inline void combine_coo(TemporalGraphBlock &_ret,
                                 e_search = std::max(int(e_it - ts.begin()) - 1, s_search);
                             }
                             if (tid == 0)
-                                ret[0].search_time += omp_get_wtime() - t_search_s;
+                                ret[0]->search_time += omp_get_wtime() - t_search_s;
                         }
                         // std::cout << n << " " << s_search << " " << e_search << std::endl;
                         double t_sample_s = omp_get_wtime();
@@ -559,8 +522,7 @@ inline void combine_coo(TemporalGraphBlock &_ret,
                             {
                                 if (ts[k] < nts + offset - 1e-7f)
                                 {
-                                    add_neighbor(_row[tid], _col[tid], _eid[tid], _ts[tid], _dts[tid], _nodes[tid],
-                                              k, nts, _out_node[tid]);
+                                    add_neighbor(scratch, k, nts);
                                 }
                             }
                         }
@@ -572,26 +534,25 @@ inline void combine_coo(TemporalGraphBlock &_ret,
                                 EdgeIDType picked = s_search + rand_r(&loc_seed) % (e_search - s_search + 1);
                                 if (ts[picked] < nts + offset - 1e-7f)
                                 {
-                                    add_neighbor(_row[tid], _col[tid], _eid[tid], _ts[tid], _dts[tid], _nodes[tid],
-                                                    picked, nts, _out_node[tid]);
+                                    add_neighbor(scratch, picked, nts);
                                 }
                             }
                         }
-                        _out_node[tid] += 1;
+                        ++scratch.root_count;
                         if (tid == 0)
-                            ret[0].sample_time += omp_get_wtime() - t_sample_s;
+                            ret[0]->sample_time += omp_get_wtime() - t_sample_s;
                     }
                 }
                 double t_coo_s = omp_get_wtime();
-                ret[ret.size() - 1 - i].ts.insert(ret[ret.size() - 1 - i].ts.end(), 
+                ret[ret.size() - 1 - i]->ts.insert(ret[ret.size() - 1 - i]->ts.end(),
                                                   root_ts->begin(), root_ts->end());
-                ret[ret.size() - 1 - i].nodes.insert(ret[ret.size() - 1 - i].nodes.end(), 
+                ret[ret.size() - 1 - i]->nodes.insert(ret[ret.size() - 1 - i]->nodes.end(),
                                                      root_nodes->begin(), root_nodes->end());
-                ret[ret.size() - 1 - i].dts.resize(root_nodes->size());
-                combine_coo(ret[ret.size() - 1 - i], _row, _col, _eid, _ts, _dts, _nodes, _out_node);
-                ret[0].coo_time += omp_get_wtime() - t_coo_s;
+                ret[ret.size() - 1 - i]->dts.resize(root_nodes->size());
+                combine_coo(*ret[ret.size() - 1 - i], active_threads);
+                ret[0]->coo_time += omp_get_wtime() - t_coo_s;
             }
-            ret[0].tot_time += omp_get_wtime() - t_s;
+            ret[0]->tot_time += omp_get_wtime() - t_s;
         }
         
         void sample(std::vector<NodeIDType> &root_nodes, std::vector<TimeStampType> &root_ts, std::vector<NodeIDType> &csrFlag)
@@ -684,16 +645,18 @@ inline void combine_coo(TemporalGraphBlock &_ret,
                 }
             }
 #endif
-            ret.resize(0);
+            ret.clear();
             bool first_layer = true;
             bool use_ptr = false;
             for (int i = 0; i < num_layers; i++)
             {
-                ret.resize(ret.size() + num_history);
+                for (int history = 0; history < num_history; ++history) {
+                    ret.push_back(std::make_shared<TemporalGraphBlock>());
+                }
                 if (csrFlag.size() >= 3) {
-                    ret[0].uniFlag = csrFlag[0];
-                    ret[0].invFlag = csrFlag[1];
-                    ret[0].cntFlag = csrFlag[2];
+                    ret[0]->uniFlag = csrFlag[0];
+                    ret[0]->invFlag = csrFlag[1];
+                    ret[0]->cntFlag = csrFlag[2];
                 } else {
                     // std::cout << "Error: csrFlag size must be at least 3" << std::endl;
                 }
@@ -1100,35 +1063,56 @@ inline void combine_coo(TemporalGraphBlock &_ret,
         }
     };
 
-template<typename T>
-inline py::array vec2npy(const std::vector<T> &vec)
+template <typename T>
+py::array block_array(const std::shared_ptr<TemporalGraphBlock> &block,
+                      const std::vector<T> &values, bool copy)
 {
-    // need to let python garbage collector handle C++ vector memory 
-    // see https://github.com/pybind/pybind11/issues/1042
-    auto v = new std::vector<T>(vec);
-    auto capsule = py::capsule(v, [](void *v)
-                               { delete reinterpret_cast<std::vector<T> *>(v); });
-    return py::array(v->size(), v->data(), capsule);
-    // return py::array(vec.size(), vec.data());
+    if (copy) {
+        py::array_t<T> result(values.size());
+        std::copy(values.begin(), values.end(), result.mutable_data());
+        return result;
+    }
+    py::array_t<T> result(values.size(), values.data(), py::cast(block));
+    result.attr("setflags")(py::arg("write") = false);
+    return result;
 }
 
 PYBIND11_MODULE(sampler_core, m)
 {
-    py::class_<TemporalGraphBlock>(m, "TemporalGraphBlock")
+    m.attr("has_readonly_block_views") = true;
+    py::class_<TemporalGraphBlock, std::shared_ptr<TemporalGraphBlock>>(m, "TemporalGraphBlock")
         .def(py::init<std::vector<NodeIDType> &, std::vector<NodeIDType> &,
                       std::vector<EdgeIDType> &, std::vector<TimeStampType> &,
                       std::vector<TimeStampType> &, std::vector<NodeIDType> &,
                       std::vector<EdgeIDType> &, std::vector<EdgeIDType> &,std::vector<EdgeIDType> &,
                       NodeIDType, NodeIDType>())
-        .def("row", [](const TemporalGraphBlock &tgb) { return vec2npy(tgb.row); })
-        .def("col", [](const TemporalGraphBlock &tgb) { return vec2npy(tgb.col); })
-        .def("eid", [](const TemporalGraphBlock &tgb) { return vec2npy(tgb.eid); })
-        .def("ts", [](const TemporalGraphBlock &tgb) { return vec2npy(tgb.ts); })
-        .def("dts", [](const TemporalGraphBlock &tgb) { return vec2npy(tgb.dts); })
-        .def("nodes", [](const TemporalGraphBlock &tgb) { return vec2npy(tgb.nodes); })
-        .def("uniE", [](const TemporalGraphBlock &tgb) { return vec2npy(tgb.uniE); })
-        .def("invE", [](const TemporalGraphBlock &tgb) { return vec2npy(tgb.invE); })
-        .def("cntE", [](const TemporalGraphBlock &tgb) { return vec2npy(tgb.cntE); })
+        .def("row", [](const std::shared_ptr<TemporalGraphBlock> &block, bool copy) {
+            return block_array(block, block->row, copy);
+        }, py::arg("copy") = true)
+        .def("col", [](const std::shared_ptr<TemporalGraphBlock> &block, bool copy) {
+            return block_array(block, block->col, copy);
+        }, py::arg("copy") = true)
+        .def("eid", [](const std::shared_ptr<TemporalGraphBlock> &block, bool copy) {
+            return block_array(block, block->eid, copy);
+        }, py::arg("copy") = true)
+        .def("ts", [](const std::shared_ptr<TemporalGraphBlock> &block, bool copy) {
+            return block_array(block, block->ts, copy);
+        }, py::arg("copy") = true)
+        .def("dts", [](const std::shared_ptr<TemporalGraphBlock> &block, bool copy) {
+            return block_array(block, block->dts, copy);
+        }, py::arg("copy") = true)
+        .def("nodes", [](const std::shared_ptr<TemporalGraphBlock> &block, bool copy) {
+            return block_array(block, block->nodes, copy);
+        }, py::arg("copy") = true)
+        .def("uniE", [](const std::shared_ptr<TemporalGraphBlock> &block, bool copy) {
+            return block_array(block, block->uniE, copy);
+        }, py::arg("copy") = true)
+        .def("invE", [](const std::shared_ptr<TemporalGraphBlock> &block, bool copy) {
+            return block_array(block, block->invE, copy);
+        }, py::arg("copy") = true)
+        .def("cntE", [](const std::shared_ptr<TemporalGraphBlock> &block, bool copy) {
+            return block_array(block, block->cntE, copy);
+        }, py::arg("copy") = true)
         .def("dim_in", [](const TemporalGraphBlock &tgb) { return tgb.dim_in; })
         .def("dim_out", [](const TemporalGraphBlock &tgb) { return tgb.dim_out; })
         .def("tot_time", [](const TemporalGraphBlock &tgb) { return tgb.tot_time; })
@@ -1143,7 +1127,7 @@ PYBIND11_MODULE(sampler_core, m)
                       int, TimeStampType>())
         .def("sample", &ParallelSampler::sample)
         .def("reset", &ParallelSampler::reset)
-        .def("get_ret", [](const ParallelSampler &ps) { return ps.ret; })
+        .def("get_ret", [](const ParallelSampler &ps) -> const auto & { return ps.ret; })
         .def("configOMP", &ParallelSampler::configOMP)
         .def("clear_cpu_affinity", &ParallelSampler::clear_cpu_affinity)
         .def("check_bind", &ParallelSampler::check_bind, py::arg("see_num"));

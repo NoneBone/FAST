@@ -235,7 +235,7 @@ def eval(mode='val'):
                 if args.csr_out and args.fast_esm and not args.fused_tgat_attention:
                     for idx,_ in enumerate(ret):
                         inv_idx = len(ret)-1-idx
-                        fm.cntE.append(torch.from_numpy(ret[inv_idx].cntE()).cuda())
+                        fm.cntE.append(torch.from_numpy(sampled_array(ret[inv_idx], "cntE")).cuda())
 
                 mfgs = to_dgl_blocks(ret, sample_param['history'], fused_attention=args.fused_tgat_attention)
             else:
@@ -384,7 +384,7 @@ for e in range(args.epochNum):
             if args.csr_out and args.fast_esm and not args.fused_tgat_attention:
                 for idx,_ in enumerate(ret):
                     inv_idx = len(ret)-1-idx
-                    fm.cntE.append(torch.from_numpy(ret[inv_idx].cntE()).cuda())
+                    fm.cntE.append(torch.from_numpy(sampled_array(ret[inv_idx], "cntE")).cuda())
             
         if  (args.cache_method or args.slim_trans) and ( args.cache_ratio!=1 or "TGN" in args.config):
             # 2 block

@@ -184,11 +184,11 @@ class subGraphCacheConfig:
                 ret = sampler.get_ret()
                 for idx, r in enumerate(ret):
                     if idx == 0:
-                        if len(ret)==1: sample_num_node[torch.from_numpy(r.nodes()).cuda()] += 1 #  when 1 layer  
-                        sample_num_edge[torch.from_numpy(r.eid()).cuda()] += 1
+                        if len(ret)==1: sample_num_node[torch.from_numpy(sampled_array(r, "nodes")).cuda()] += 1 #  when 1 layer
+                        sample_num_edge[torch.from_numpy(sampled_array(r, "eid")).cuda()] += 1
                     else:
-                        sample_num_node[torch.from_numpy(r.nodes()).cuda()] += 1 
-                        sample_num_edge[torch.from_numpy(r.eid()).cuda()] += 1
+                        sample_num_node[torch.from_numpy(sampled_array(r, "nodes")).cuda()] += 1
+                        sample_num_edge[torch.from_numpy(sampled_array(r, "eid")).cuda()] += 1
 
             node_score_ct, indices_node = torch.sort(sample_num_node,descending=True)
             edge_score_ct, indices_edge = torch.sort(sample_num_edge,descending=True)
@@ -290,13 +290,13 @@ class subGraphCacheConfig:
 
     def fetch_partial_cache(self, input_feats, blocks):
         # CT already provides the unique edge IDs and the expansion indices on the CPU.
-        node_ids = blocks[-1].nodes()
+        node_ids = sampled_array(blocks[-1], "nodes")
         if self.cacheFeats_node.size(0) == self.node_num:
             requests = [(0, node_ids, None)]
         else:
             unique_nodes, node_inverse = np.unique(node_ids, return_inverse=True)
             requests = [(0, unique_nodes, node_inverse)]
-        requests.extend((1, block.uniE(), block.invE()) for block in blocks)
+        requests.extend((1, sampled_array(block, "uniE"), sampled_array(block, "invE")) for block in blocks)
 
         indices = []
         misses = [[], []]

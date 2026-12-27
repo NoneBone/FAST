@@ -5,6 +5,7 @@ import dgl
 import time
 import pandas as pd
 import numpy as np
+import sampler_core
 from fast_util.efficientGOP import *
 from fast_util.helper import *
 
@@ -64,21 +65,28 @@ def parse_config(f):
     train_param = conf['train'][0]
     return sample_param, memory_param, gnn_param, train_param
 
+def sampled_array(block, name):
+    getter = getattr(block, name)
+    if getattr(sampler_core, 'has_readonly_block_views', False):
+        return getter(copy=False)
+    return getter()
+
+
 def to_dgl_blocks(ret, hist, reverse=False, cuda=True, fused_attention=False):
     mfgs = list()
     for r in ret:
         if not reverse:
-            rows = r.row()
-            b = dgl.create_block((r.col(), rows), num_src_nodes=r.dim_in(), num_dst_nodes=r.dim_out())
-            b.srcdata['ID'] = torch.from_numpy(r.nodes())
-            b.edata['dt'] = torch.from_numpy(r.dts())[b.num_dst_nodes():]
-            b.srcdata['ts'] = torch.from_numpy(r.ts())
+            rows = sampled_array(r, "row")
+            b = dgl.create_block((sampled_array(r, "col"), rows), num_src_nodes=r.dim_in(), num_dst_nodes=r.dim_out())
+            b.srcdata['ID'] = torch.from_numpy(sampled_array(r, "nodes"))
+            b.edata['dt'] = torch.from_numpy(sampled_array(r, "dts"))[b.num_dst_nodes():]
+            b.srcdata['ts'] = torch.from_numpy(sampled_array(r, "ts"))
         else:
-            b = dgl.create_block((r.row(), r.col()), num_src_nodes=r.dim_out(), num_dst_nodes=r.dim_in())
-            b.dstdata['ID'] = torch.from_numpy(r.nodes())
-            b.edata['dt'] = torch.from_numpy(r.dts())[b.num_src_nodes():]
-            b.dstdata['ts'] = torch.from_numpy(r.ts())
-        b.edata['ID'] = torch.from_numpy(r.eid())
+            b = dgl.create_block((sampled_array(r, "row"), sampled_array(r, "col")), num_src_nodes=r.dim_out(), num_dst_nodes=r.dim_in())
+            b.dstdata['ID'] = torch.from_numpy(sampled_array(r, "nodes"))
+            b.edata['dt'] = torch.from_numpy(sampled_array(r, "dts"))[b.num_src_nodes():]
+            b.dstdata['ts'] = torch.from_numpy(sampled_array(r, "ts"))
+        b.edata['ID'] = torch.from_numpy(sampled_array(r, "eid"))
         if cuda:
             b = b.to('cuda:0')
         if not reverse:
@@ -103,17 +111,17 @@ def mfgs_fetch(ret, mfgs, hist, layer, fetchCPU=False):
         sample_id_t.append([])
         ctData.append([])
         if fetchCPU:
-            sample_id_t[i].append(torch.from_numpy(ret[(layer-1)*hist+i].nodes()))
+            sample_id_t[i].append(torch.from_numpy(sampled_array(ret[(layer-1)*hist+i], "nodes")))
         else:
             sample_id_t[i].append(mfgs[0][0].srcdata['ID'])
         for idx in range(layer):
             lid = i+(idx)*hist
             if fetchCPU:
-                sample_id_t[i].append(torch.from_numpy(ret[lid].eid())) # USE
+                sample_id_t[i].append(torch.from_numpy(sampled_array(ret[lid], "eid"))) # USE
             else:
                 sample_id_t[i].append(mfgs[-1-idx][0].edata['ID']) # USE
-            ctData[i].append(ret[lid].uniE())
-            ctData[i].append(ret[lid].invE())
+            ctData[i].append(sampled_array(ret[lid], "uniE"))
+            ctData[i].append(sampled_array(ret[lid], "invE"))
     return sample_id_t, ctData
 
 def node_to_dgl_blocks(root_nodes, ts, cuda=True):
