@@ -41,7 +41,9 @@ std::vector<torch::Tensor> computation_aware_backward_tgat_cuda(// temporal
     torch::Tensor d_input,
     int src_num,
     int aggNodePB,
-    int aggFeat
+    int aggFeat,
+    bool unique_source_rows,
+    bool vector_io
 );
 
 std::vector<torch::Tensor> forward_edge_softmax_cuda(
@@ -372,7 +374,9 @@ std::vector<torch::Tensor> computation_aware_backward_tgat(// temporal
     torch::Tensor d_input,
     int src_num,
     int aggNodePB,
-    int aggFeat
+    int aggFeat,
+    bool unique_source_rows,
+    bool vector_io
 ){
     CHECK_INPUT(src_edges);
     CHECK_INPUT(dst_edges);
@@ -384,7 +388,9 @@ std::vector<torch::Tensor> computation_aware_backward_tgat(// temporal
         d_input,
         src_num,
         aggNodePB,
-        aggFeat
+        aggFeat,
+        unique_source_rows,
+        vector_io
         );
 }
 std::vector<torch::Tensor> backward_edge_softmax(// edge_softmax backward
@@ -618,7 +624,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("getBalancedPtr", &getBalancedPtr, "balanced_ptr (CUDA)");
   // global-based
   m.def("forward_tgat", &computation_aware_forward_tgat, "computation_aware_forward_tgat (CUDA)");
-  m.def("backward_tgat", &computation_aware_backward_tgat, "computation_aware_backward_tgat (CUDA)");
+  m.def("backward_tgat", &computation_aware_backward_tgat, "computation_aware_backward_tgat (CUDA)",
+        py::arg("dst_indices"), py::arg("src_indices"), py::arg("grad_output"),
+        py::arg("num_src_nodes"), py::arg("edges_per_block"), py::arg("feature_tile"),
+        py::arg("unique_source_rows") = false, py::arg("vector_io") = false);
+  m.attr("has_vector_tgat_backward") = true;
+  m.attr("has_unique_tgat_backward") = true;
   m.attr("has_async_esm") = true;
   m.def("forward_edge_softmax", &forward_edge_softmax, "esm (CUDA)",
         py::arg("indptr"), py::arg("indices"), py::arg("input_feat"),

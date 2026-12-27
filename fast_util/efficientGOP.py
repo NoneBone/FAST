@@ -114,7 +114,7 @@ class ESM_Function_TGAT(torch.autograd.Function):
     
 class MA_Function_TGAT(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, src_edge, dst_edge_9764, input_feat, num_dst_nodes, neighbor_num=10, num_heads=2, densePtr=None, denseInd=None):
+    def forward(ctx, src_edge, dst_edge_9764, input_feat, num_dst_nodes, neighbor_num=10, num_heads=2, densePtr=None, denseInd=None, unique_source_rows=False):
         if fm.fastAggFlag == 2:
             X_prime = fastAgg.forward_tgat_shd(densePtr, denseInd, src_edge, dst_edge_9764, input_feat, num_dst_nodes, fm.aggNodePB, fm.aggFeat)[0]
             ctx.save_for_backward(src_edge, dst_edge_9764, densePtr, denseInd)
@@ -124,6 +124,7 @@ class MA_Function_TGAT(torch.autograd.Function):
         else:
             raise ValueError("fastAggFlag must be 1 or 2")
         
+        ctx.unique_source_rows = unique_source_rows
         ctx.src_nodes = input_feat.size(0)
         ctx.num_heads = num_heads
         ctx.neighbor_num = neighbor_num
@@ -143,11 +144,21 @@ class MA_Function_TGAT(torch.autograd.Function):
         if fm.fastAggFlag == 2:
             d_x = fastAgg.backward_tgat_shd(densePtr, denseInd, src_edge, dst_edge_9764, d_input, node_num_7882, fm.aggNodePB, fm.aggFeat)[0]
         elif fm.fastAggFlag == 1:
-            d_x = fastAgg.backward_tgat(src_edge, dst_edge_9764, d_input, node_num_7882, fm.aggNodePB, fm.aggFeat)[0]
+            # Older installed extensions expose only the atomic signature.
+            unique_args = (True,) if (
+                ctx.unique_source_rows and getattr(fastAgg, 'has_unique_tgat_backward', False)
+            ) else ()
+            if unique_args and getattr(fastAgg, 'has_vector_tgat_backward', False):
+                unique_args = (True, True)
+            d_x = fastAgg.backward_tgat(
+                src_edge, dst_edge_9764, d_input, node_num_7882,
+                fm.aggNodePB, fm.aggFeat, *unique_args
+            )[0]
         else:
             raise ValueError("fastAggFlag must be 1 or 2")
         verify_ma_backward(src_edge, dst_edge_9764, d_input, d_x, fm.BACKWARD_VERIFY_ERR, fm.fastAggFlag)
-        return None, None, d_x, None, None, None, None, None
+        grads = (None, None, d_x, None, None, None, None, None, None)
+        return grads[:len(ctx.needs_input_grad)]
 
 def unique2indptr(dstID, dstNum):
     localID_t, deg_t = torch.unique(dstID, return_counts=True)

@@ -81,6 +81,9 @@ def to_dgl_blocks(ret, hist, reverse=False, cuda=True, fused_attention=False):
         b.edata['ID'] = torch.from_numpy(r.eid())
         if cuda:
             b = b.to('cuda:0')
+        if not reverse:
+            # The temporal sampler assigns a new source row to each sampled edge.
+            b.tgat_unique_source_rows = True
         if fused_attention and not reverse:
             # Preserve empty destination rows while edge IDs remain in sampler order.
             degrees = np.bincount(rows, minlength=b.num_dst_nodes())

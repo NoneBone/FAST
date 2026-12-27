@@ -255,7 +255,10 @@ class TransfomerAttentionLayer(torch.nn.Module):
                         b.srcdata['v'] = src_v
                     b.update_all(dgl.function.copy_u('v', 'm'), dgl.function.sum('m', 'h'))
                 elif fm.fastAggFlag == 1:
-                    aggTemp = MA_Function_TGAT.apply(b.edges()[1], b.edges()[0], src_v, b.num_dst_nodes(), 10, 2, b.srcdata['h'], self.dim_node_feat) # 
+                    aggTemp = MA_Function_TGAT.apply(
+                        b.edges()[1], b.edges()[0], src_v, b.num_dst_nodes(), 10, 2,
+                        None, None, getattr(b, 'tgat_unique_source_rows', False)
+                    )
                 elif fm.fastAggFlag == 2:
                     if not fm.fastESMFlag:
                         if fm.CSR_OUT:

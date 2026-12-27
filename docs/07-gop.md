@@ -135,3 +135,97 @@ NCU 两组均使用 60,000 条边、2 个头、每头 50 维、Dropout 0.1 和�
 同轮 NCU 采样的融合前向耗时下降 23.4%，反向下降 4.8%，合计从 694.69 µs 降至 608.83 µs，下降 12.4%。额外 sector 是指令级计数，减少的 sector 不能直接折算为 DRAM 字节，两阶段仍接近 DRAM 带宽上限。原始计数器和源码关联见 [标量报告](exp-07/fused_tgat_attention_p2_scalar.ncu-rep)、[float2 报告](exp-07/fused_tgat_attention_p2_vector.ncu-rep)。历史采集中两组都传入 `--strided-kv`，标量组曾追加 `--scalar-io`。
 
 固定输入的输出和 Q/K/V 梯度通过原有 PyTorch 对照单测。真实 LASTFM 训练关闭 P1，沿用 `--fused_kv --fused_adam --host_cache_fetch --fused_tgat_attention`，按标量、向量、向量、标量顺序各跑两个独立的单 epoch。标量整轮计时为 4.33 / 4.25 s，向量为 4.29 / 4.25 s，差异落在这四次运行的波动范围内。标量验证 AP/AUC 为 0.695578 / 0.756783，向量为 0.695402 / 0.756771。向量路径改变了 warp 内点积加法顺序，训练结果存在小幅数值差异。当前结果确认了合并访存和融合 kernel 的收益，尚未测到稳定的整轮加速。
+
+## aggegrator 算子分析
+
+## 独立 TGAT 聚合算子单测与 NCU
+
+`--fast_agg 1` 在未开启 `--fused_tgat_attention` 时调用 `MA_Function_TGAT`，对应 [aggregate_acc_kernel.cu](../getFastAgg/cuda_operators/aggregate_acc_kernel.cu) 中的前向和反向 CUDA kernel。文档中的优化 4 启用了融合 Attention，聚合在融合 kernel 内完成，前向于独立聚合分支之前返回。下表测的是异步 ESM 等配置仍使用的独立聚合路径。
+
+单测复用 Attention 的固定拓扑。6,000 个目标节点、60,000 条边，度数按 `0, 1, 9, 10, 15, 25` 循环。输入和梯度为 FP32，边消息维度为 100。逐边消息放在 6,000 行零前缀之后，源索引各自对应一个边消息，目标索引包含重复项和孤立节点。前向输出 `[6000, 100]` 和输入梯度 `[66000, 100]` 均通过 PyTorch `index_add` 与 autograd 对照，梯度逐元素一致。
+
+RTX 4060 Ti 使用 cp38/CUDA 11.8 的 fastAgg 和 NCU 2025.1.1。预热 20 次后采集一对 kernel，计时范围为主 kernel，输出张量的清零由另外的 kernel 完成。
+
+| Kernel | 耗时（µs） | DRAM 吞吐 | SM 计算吞吐 | 实测占用率 | 额外全局 sector |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 前向 | 190.94 | 50.00%（143.84 GB/s） | 19.21% | 61.09% | 198,000 |
+| 反向 | 210.30 | 64.65%（185.99 GB/s） | 17.46% | 62.64% | 198,000 |
+
+两个 kernel 均启动 7,500 个 `dim3(128, 8)` block。特征宽度为 100，沿特征轴每条边预留 128 个线程位置，28 个在边界检查处退出。额外 sector 占各自理论请求数约 9%。前向对同一目标节点的多条边使用 `atomicAdd`，可能产生写入竞争。反向也使用原子加，而这一 TGAT 布局中的源行索引唯一，值得单独对照普通写入。当前 NCU 数字量化了吞吐和额外访存，尚未单独量化原子竞争和线程利用率各自造成的耗时。
+
+在 `07-FAST` 目录复现。原始报告为 [tgat_aggregate_acc.ncu-rep](exp-07/tgat_aggregate_acc.ncu-rep)。
+
+```sh
+sudo /usr/local/cuda-12.8/bin/ncu --profile-from-start off \
+  --kernel-name-base function \
+  --kernel-name 'regex:^computation_aware_(forward|backward)_tgat_cuda_kernel$' \
+  --set detailed --export docs/exp-07/tgat_aggregate_acc_repro \
+  /home/l8w/miniconda3/envs/cp38/bin/python docs/exp-07/test_tgat_aggregate.py --profile
+```
+
+### 独立聚合内核优化优先级
+
+1. **P0 · 反向对唯一消息行直接写回。** TGAT 普通采样给每条边分配独立消息行。在调用方能保证该约束时，把反向的 `atomicAdd` 改为 `d_values[src[e], f] = d_output[dst[e], f]`。首版保留输出清零，确认正确后再试验只清零未被写回的前缀。合并邻居或复用消息行的调用继续走原子累加路径。用 NCU 比较反向耗时和原子指令数，另用 CUDA Event 测量包含清零的完整反向。
+2. **P1 · 前向按目标节点做 CSR 归约。** 给每个 warp 分配一个目标行，lane 沿特征维连续访问。按 CSR 遍历入边，在寄存器内累加，最后每个输出元素写一次。空行直接写零，可省掉独立的输出清零。CSR 必须包含空行并与边顺序一致，优先复用采样或 block 准备阶段的结果。先对照现有 `--fast_agg 2` 实现的 CSR 格式，再决定能否复用其内核。复测前向耗时、DRAM 读写量及高低度数行的负载，计入新增 CSR 准备成本。
+3. **P2 · 针对 100 维检查访存和线程块配置。** 当前两阶段各有 198,000 个额外 sector。使用带源码行号的 NCU 报告定位具体指令，再比较较小线程块及满足对齐条件的向量读写。向量写回适用于 P0 的普通存储和 P1 的归约输出。尾部单独处理，并保留通用维度路径。比较额外 sector、实际 DRAM 字节量和耗时，避免只根据占用率或单项计数器选方案。
+
+每项改动独立对照当前 60,000 边的单测，再用真实 LASTFM 批次复测 `--fast_agg 1 --async_esm`。验收覆盖重复目标节点、孤立节点和共享消息行的回退路径，同时记录主 kernel 与完整聚合接口的耗时。
+
+#### P0 实施与复测
+
+普通时序采样给每条边分配独立的源消息行。构建 block 时记录这一约束，反向将每个边梯度直接写到对应源行。共享消息行继续累加。输出仍整张清零，保障前缀和其它未写入行的梯度为零，并使本次对照只改变写回方式。加载旧 fastAgg 时自动走原子累加。独立聚合单测覆盖唯一行的两个实现和共享行回退，前向与 PyTorch 参考一致，反向梯度逐元素一致。
+
+同一扩展在同一轮 NCU 采样中比较两个反向 kernel。固定输入沿用 60,000 条边、100 维 FP32。源码关联确认原子版写回编译为 `RED.E.ADD.F32`，直接写回版为 `STG.E`。
+
+| 反向主 kernel 指标 | 原子累加 | 直接写回 |
+| --- | ---: | ---: |
+| 耗时（µs） | 241.28 | 187.39 |
+| DRAM 读取（MB） | 26.98 | 2.99 |
+| DRAM 写入（MB） | 24.33 | 20.85 |
+| DRAM 吞吐占峰值 | 73.92% | 44.24% |
+| 实测占用率 | 52.47% | 57.00% |
+| 额外全局 sector | 198,000 | 198,000 |
+
+主 kernel 耗时下降 **22.3%**，DRAM 总流量从 51.31 MB 降到 23.85 MB，下降约 **53.5%**。额外 sector 数保持 198,000，特征布局和线程块形状留待 P2。包含梯度张量分配与清零的完整聚合反向，预热 20 对后交替测各 100 次，CUDA Event 中位数从 **189.18 µs** 降到 **174.08 µs**（下降 **8.0%**），同步墙钟中位数从 193.65 µs 降到 177.99 µs。完整路径与 NCU kernel 计时来自独立运行，NCU 使用计数器重放，两组绝对值不可直接相减。
+
+真实 LASTFM 在相同扩展上分别运行一轮，使用 `--fast_agg 1 --async_esm --fused_kv --fused_adam --host_cache_fetch`。两轮各触发 906 次对应反向。原子版和直接写回版的整轮计时分别为 4.78 s 和 4.73 s，反向阶段分别为 0.80 s 和 0.79 s，验证 AP/AUC 分别为 0.695414 / 0.756698 和 0.695360 / 0.756719。单轮对照不足以确认稳定的整轮收益。
+
+在 `07-FAST` 目录运行。已构建的 cp38 扩展位于 `getFastAgg/build/agg-p0-local`。原始 NCU 报告为 [tgat_aggregate_p0.ncu-rep](exp-07/tgat_aggregate_p0.ncu-rep)。
+
+```sh
+export PYTHONPATH="$PWD/getFastAgg/build/agg-p0-local${PYTHONPATH:+:$PYTHONPATH}"
+/home/l8w/miniconda3/envs/cp38/bin/python docs/exp-07/test_tgat_aggregate.py
+/home/l8w/miniconda3/envs/cp38/bin/python docs/exp-07/test_tgat_aggregate.py --benchmark
+sudo env PYTHONPATH="$PYTHONPATH" /usr/local/cuda-12.8/bin/ncu \
+  --profile-from-start off --kernel-name-base function \
+  --kernel-name 'regex:^computation_aware_backward_tgat_cuda_kernel$' \
+  --set detailed --import-source yes --export docs/exp-07/tgat_aggregate_p0_repro \
+  /home/l8w/miniconda3/envs/cp38/bin/python docs/exp-07/test_tgat_aggregate.py --profile-p0
+```
+
+#### P2 实施与复测
+
+独立聚合沿用 P0 的唯一源消息行约束。FP32 行首满足 16 字节对齐且特征维可整除 4 时，反向使用 `float4` 搬运。一个 warp 对应一条边，100 维时由 25 个 lane 各读写 4 个相邻元素。线程块为 `32×8`，原始张量保持 100 维，无需 padding。奇数维度、未对齐的梯度输入和共享源行走各自的标量路径。三个 CUDA 单测通过，包括 99 维和地址偏移的回退用例。
+
+同一扩展和 NCU 采样范围内比较五种配置。输入为原有固定 60,000 条边、100 维 FP32。完整接口 CUDA Event 包含输出分配与清零，预热后交替测量各 100 次，表中为中位数。NCU 时间和 sector 仅覆盖主 kernel。
+
+| 方向 | 访存与线程块 | NCU 耗时（µs） | DRAM 总流量（MB） | DRAM 吞吐 | 额外 sector | 完整接口（µs） |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 前向 | 标量 `128×8` | 204.58 | 33.17 | 56.36% | 198,000 | 110.78 |
+| 前向 | 标量 `32×8` | 156.54 | 35.01 | 77.75% | 198,000 | 115.50 |
+| 反向 | P0 标量 `128×8` | 183.14 | 20.69 | 39.27% | 198,000 | 187.09 |
+| 反向 | 标量 `32×8` | 120.22 | 13.67 | 39.52% | 198,000 | 118.78 |
+| 反向 | `float4` `32×8` | 66.75 | 16.89 | 88.06% | 0 | 90.62 |
+
+仅缩小反向线程块就降低了耗时。保持 `32×8` 后，`float4` 又将完整反向从 118.78 µs 降至 90.62 µs。相对 P0，反向主 kernel 耗时下降 **63.6%**，完整接口下降 **51.6%**。NCU 源码关联显示 `LDG.E.128` 与 `STG.E.128`，额外 sector 从 198,000 降到零。向量版的 DRAM 总流量比同线程块的标量版更高，但实际吞吐更高。前向 `32×8` 在 NCU 重放中较快，完整接口计时却从 110.78 µs 增至 115.50 µs，训练继续使用 `128×8`。
+
+已验证的 cp38 扩展位于 `getFastAgg/build/agg-p2-local`。训练时将该目录加到 `PYTHONPATH` 前面，独立聚合的合格反向自动启用向量路径。复现入口为 [test_tgat_aggregate.py](exp-07/test_tgat_aggregate.py) 的 `--benchmark-p2` 和 `--profile-p2`，详细原始计数器与源码见 [P2 NCU 报告](exp-07/tgat_aggregate_p2.ncu-rep)。
+
+LASTFM 使用 `--fast_agg 1 --async_esm --fused_kv --fused_adam --host_cache_fetch`，按标量、向量、向量、标量顺序各跑两个独立的单 epoch，每轮核实 906 次对应反向调用。
+
+| 路径 | 整轮计时（s） | 反向阶段（s） | 验证 AP | 验证 AUC |
+| --- | --- | --- | --- | --- |
+| P0 标量 | 4.87 / 4.64 | 0.80 / 0.78 | 0.695420 / 0.695479 | 0.756809 / 0.756742 |
+| P2 向量 | 4.62 / 4.61 | 0.78 / 0.77 | 0.695537 / 0.695389 | 0.756777 / 0.756734 |
+
+两次向量训练均完成，验证指标与标量组接近。整轮差异与标量组自身波动同量级，当前可确认固定输入的聚合收益，整轮加速幅度仍需更多轮次确认。
