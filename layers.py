@@ -168,7 +168,9 @@ class TransfomerAttentionLayer(torch.nn.Module):
                     Q, K, V = FAST_QKV.apply(self.weight_q, self.weight_k, self.weight_v, self.bias_q, self.bias_k, self.bias_v,\
                                              b.srcdata['h'], b.edata['f'], b.edges()[1], time_feat, zero_time_feat, b.num_dst_nodes(), self.dim_out)
                 else:
-                    Q = self.w_q(torch.cat([b.srcdata['h'][:b.num_dst_nodes()], zero_time_feat], dim=1))[b.edges()[1]]
+                    Q = self.w_q(torch.cat([b.srcdata['h'][:b.num_dst_nodes()], zero_time_feat], dim=1))
+                    if not fm.fused_tgat_attention:
+                        Q = Q[b.edges()[1]]
                     if self.fused_kv:
                         kv_input = torch.cat([b.srcdata['h'][b.num_dst_nodes():], b.edata['f'], time_feat], dim=1)
                         # Keep separate parameters so both paths use the same checkpoints and optimizer layout.
@@ -182,6 +184,26 @@ class TransfomerAttentionLayer(torch.nn.Module):
             K = torch.reshape(K, (K.shape[0], self.num_head, -1))
             V = torch.reshape(V, (V.shape[0], self.num_head, -1))
             nsysForward.time_pop()
+            if fm.fused_tgat_attention:
+                from fast_util.fused_tgat_attention import fused_tgat_attention
+
+                nsysForward.time_push("t_fused_tgat_attention")
+                # The sampler orders edges by destination. Search all rows to keep empty ones.
+                indptr = getattr(b, 'tgat_indptr', None)
+                if indptr is None:
+                    dst = b.edges()[1]
+                    rows = torch.arange(b.num_dst_nodes() + 1, dtype=dst.dtype, device=dst.device)
+                    indptr = torch.searchsorted(dst, rows, out_int32=True)
+                agg = fused_tgat_attention(
+                    Q, K, V, indptr,
+                    self.att_dropout.p if self.training else 0.0,
+                ).flatten(1)
+                nsysForward.time_pop()
+                nsysForward.time_push("t_beforeMLP")
+                rst = self._output_projection(torch.cat((agg, b.srcdata['h'][:b.num_dst_nodes()]), dim=1))
+                nsysForward.time_pop()
+                return rst
+
             nsysForward.time_push("t_eleM")
             if fm.fastESMFlag == 3:
                 f_tmp = torch.sum(Q*K, dim=2) # multiply and sum no need to be fused 
@@ -279,12 +301,12 @@ class TransfomerAttentionLayer(torch.nn.Module):
                     fm.FORWARD_VERIFY_ERR,
                     f"(layer={_layers}, hist={_hist}, fastESMFlag={fm.fastESMFlag}, fastAggFlag={fm.fastAggFlag})",
                 )
-        rst = self.w_out(rst)
-        rst = torch.nn.functional.relu(self.dropout(rst))
-        tmp = self.layer_norm(rst)
+        output = self._output_projection(rst)
         nsysForward.time_pop()
+        return output
 
-        return tmp
+    def _output_projection(self, features):
+        return self.layer_norm(torch.nn.functional.relu(self.dropout(self.w_out(features))))
 
 class IdentityNormLayer(torch.nn.Module):
 

@@ -24,6 +24,8 @@ parser.add_argument('--csr_out', type=int, default=1, help='use the CT default')
 parser.add_argument('--fast_esm', type=int, default=1, help='the technique in fast edge-softmax.')
 parser.add_argument('--async_esm', action='store_true', help='run fast_esm=1 on the current CUDA stream without host synchronization')
 parser.add_argument('--fast_agg', type=int, default=1, help='the technique in fast aggegrate.')
+parser.add_argument('--fused_tgat_attention', action='store_true',
+                    help='use fused CUDA attention for full-feature TGAT')
 parser.add_argument('--fused_kv', action='store_true', help='merge key and value projections in full-feature temporal attention')
 parser.add_argument('--fused_adam', action='store_true', help='use PyTorch fused CUDA Adam')
 parser.add_argument('--host_cache_fetch', action='store_true', help='pack partial-cache feature transfers on the CPU for two-layer TGAT')
@@ -31,7 +33,17 @@ parser.add_argument('--tqdm_on', type=int, default=1, help='open the tqdm for be
 # deperated
 parser.add_argument('--config', type=str,default='', help='(deperated) config by model_name and neighbor_num')
 
+parser.add_argument('--export_tgat_onnx', metavar='PATH',
+                    help='export the prepared first training batch forward to ONNX and exit')
 args=parser.parse_args()
+if args.export_tgat_onnx and (
+    args.model_name != 'TGAT' or len(args.neighbor_num) != 2 or args.epochNum < 1
+    or (args.fast_agg, args.fast_esm, args.csr_out) not in ((0, 0, 0), (1, 1, 1))
+    or args.fused_kv
+):
+    parser.error('--export_tgat_onnx supports two-layer TGAT with the baseline, paper or fused attention backend')
+if args.export_tgat_onnx and args.csr_out and args.cache_ratio == 1 and not args.fused_tgat_attention:
+    parser.error('--export_tgat_onnx with CSR requires cache_ratio != 1')
 
 import os
 os.environ['CUDA_VISIBLE_DEVICES'] = args.gpu
@@ -139,6 +151,22 @@ gnn_dim_edge = 0 if edge_feats is None else edge_feats.shape[1]
 combine_first = False
 if 'combine_neighs' in train_param and train_param['combine_neighs']:
     combine_first = True
+if args.fused_tgat_attention:
+    if (
+        args.model_name != 'TGAT' or gnn_param['arch'] != 'transformer_attention'
+        or sample_param['history'] != 1 or combine_first
+        or min(gnn_dim_node, gnn_dim_edge, gnn_param['dim_time']) <= 0
+        or gnn_param['dim_out'] // gnn_param['att_head'] > 64
+        or args.async_esm
+    ):
+        parser.error('--fused_tgat_attention requires full-feature, single-history TGAT '
+                     'with head dimension at most 64 and without --async_esm')
+    from fast_util.fused_tgat_attention import preload_fused_tgat_attention
+
+    print("Loading fused TGAT attention CUDA extension (first build can take a minute)...",
+          flush=True)
+    preload_fused_tgat_attention()
+    fm.fused_tgat_attention = True
 model = GeneralModel(gnn_dim_node, gnn_dim_edge, sample_param, memory_param, gnn_param, train_param,
                      combined=combine_first, fused_kv=args.fused_kv).cuda()
 mailbox = MailBox(memory_param, g['indptr'].shape[0] - 1, gnn_dim_edge) if memory_param['type'] != 'none' else None
@@ -204,12 +232,12 @@ def eval(mode='val'):
                 ret = sampler.get_ret()
             if gnn_param['arch'] != 'identity':
                 fm.cntE=[]
-                if args.csr_out and (args.fast_esm):
+                if args.csr_out and args.fast_esm and not args.fused_tgat_attention:
                     for idx,_ in enumerate(ret):
                         inv_idx = len(ret)-1-idx
                         fm.cntE.append(torch.from_numpy(ret[inv_idx].cntE()).cuda())
 
-                mfgs = to_dgl_blocks(ret, sample_param['history'])
+                mfgs = to_dgl_blocks(ret, sample_param['history'], fused_attention=args.fused_tgat_attention)
             else:
                 mfgs = node_to_dgl_blocks(root_nodes, ts)
             mfgs = prepare_input(mfgs, node_feats, edge_feats, combine_first=combine_first)
@@ -353,7 +381,7 @@ for e in range(args.epochNum):
         timeStack.time_push("t_prep")
         if gnn_param['arch'] != 'identity':
             fm.cntE=[]
-            if args.csr_out and (args.fast_esm):
+            if args.csr_out and args.fast_esm and not args.fused_tgat_attention:
                 for idx,_ in enumerate(ret):
                     inv_idx = len(ret)-1-idx
                     fm.cntE.append(torch.from_numpy(ret[inv_idx].cntE()).cuda())
@@ -361,7 +389,7 @@ for e in range(args.epochNum):
         if  (args.cache_method or args.slim_trans) and ( args.cache_ratio!=1 or "TGN" in args.config):
             # 2 block
             if gnn_param['arch'] != 'identity':
-                mfgs = to_dgl_blocks(ret, sample_param['history'])
+                mfgs = to_dgl_blocks(ret, sample_param['history'], fused_attention=args.fused_tgat_attention)
             else:
                 mfgs = node_to_dgl_blocks(root_nodes, ts)
             if args.host_cache_fetch:
@@ -377,13 +405,18 @@ for e in range(args.epochNum):
             cacheConfig.node_uni_inv=None
         else:
             if gnn_param['arch'] != 'identity':
-                mfgs = to_dgl_blocks(ret, sample_param['history'])
+                mfgs = to_dgl_blocks(ret, sample_param['history'], fused_attention=args.fused_tgat_attention)
             else:
                 mfgs = node_to_dgl_blocks(root_nodes, ts)
             mfgs = prepare_input(mfgs, node_feats, edge_feats, combine_first=combine_first)
             if mailbox is not None:
                 mailbox.prep_input_mails(mfgs[0])
         timeStack.time_pop("t_prep")
+
+        if args.export_tgat_onnx:
+            from export_tgat_onnx import export_tgat_forward
+            export_tgat_forward(model, mfgs, args.export_tgat_onnx)
+            raise SystemExit(0)
 
         useNum -= 1
         timeStack.time_push("t_forward")

@@ -10,6 +10,7 @@ class forwardManager(object):
         self.fastAggFlag = 0
         self.fastESMFlag = 0
         self.async_esm = False
+        self.fused_tgat_attention = False
         self.CSR_OUT = 0
         self.reduceSize = 16
         self.node_num_per_block = 1

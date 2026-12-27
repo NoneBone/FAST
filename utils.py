@@ -64,11 +64,12 @@ def parse_config(f):
     train_param = conf['train'][0]
     return sample_param, memory_param, gnn_param, train_param
 
-def to_dgl_blocks(ret, hist, reverse=False, cuda=True):
+def to_dgl_blocks(ret, hist, reverse=False, cuda=True, fused_attention=False):
     mfgs = list()
     for r in ret:
         if not reverse:
-            b = dgl.create_block((r.col(), r.row()), num_src_nodes=r.dim_in(), num_dst_nodes=r.dim_out())
+            rows = r.row()
+            b = dgl.create_block((r.col(), rows), num_src_nodes=r.dim_in(), num_dst_nodes=r.dim_out())
             b.srcdata['ID'] = torch.from_numpy(r.nodes())
             b.edata['dt'] = torch.from_numpy(r.dts())[b.num_dst_nodes():]
             b.srcdata['ts'] = torch.from_numpy(r.ts())
@@ -79,9 +80,15 @@ def to_dgl_blocks(ret, hist, reverse=False, cuda=True):
             b.dstdata['ts'] = torch.from_numpy(r.ts())
         b.edata['ID'] = torch.from_numpy(r.eid())
         if cuda:
-            mfgs.append(b.to('cuda:0'))
-        else:
-            mfgs.append(b)
+            b = b.to('cuda:0')
+        if fused_attention and not reverse:
+            # Preserve empty destination rows while edge IDs remain in sampler order.
+            degrees = np.bincount(rows, minlength=b.num_dst_nodes())
+            indptr = np.empty(b.num_dst_nodes() + 1, dtype=np.int32)
+            indptr[0] = 0
+            np.cumsum(degrees, out=indptr[1:])
+            b.tgat_indptr = torch.from_numpy(indptr).to(b.device)
+        mfgs.append(b)
     mfgs = list(map(list, zip(*[iter(mfgs)] * hist)))
     mfgs.reverse()
     return mfgs

@@ -14,6 +14,7 @@ intervals*/
 
 # Test data
 test_set/*
+exp-*
 
 # Log files
 *.log
@@ -25,6 +26,7 @@ test_set/*
 *.csv
 *.dat
 *.pickle
+*.onnx
 fetch*.py
 # Compiled files
 *.o
@@ -33,6 +35,8 @@ fetch*.py
 *.pyc
 *.so
 *.nsys-rep
+*.ncu-rep
 nohup.out
 *.egg
 *.egg-info/
+export_tgat_onnx.py
