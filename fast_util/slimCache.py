@@ -163,7 +163,7 @@ class subGraphCacheConfig:
             return [[node_hid], [node_sc_ct]], [[edge_hid], [edge_sc_ct]]
         else:
             # sample
-            g, df = load_graph(self.args.data)
+            g, df = load_graph(self.args.data, include_edge_ids=False)
             group_indexes = list()
             train_edge_end = int(df[df['ext_roll'].gt(0)].index[0] * preRate)
             group_indexes.append(np.array(df[:train_edge_end].index // self.args.batch_size))

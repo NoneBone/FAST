@@ -31,6 +31,12 @@ We employ four publicly available datasets in our experiments: **LastFM**, **Wik
 ```sh
 python fast_util/preprocess/txt2csv.py --data dataset_name --txt graph_data_source_file
 python fast_util/preprocess/gen_graph.py --data dataset_name 
+
+# i.e.
+python fast_util/preprocess/txt2csv.py --data BITCOIN \
+    --txt /media/l8w/Linux118/PROJECTS/27-tgnn-118/00-COMMON/DATA/BITCOIN/soc-bitcoin.edges
+python fast_util/preprocess/gen_graph.py --data BITCOIN 
+
 ```
 
 ## Train

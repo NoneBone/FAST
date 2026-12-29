@@ -1,7 +1,7 @@
 import argparse
 
 parser=argparse.ArgumentParser()
-parser.add_argument('--data', type=str,default='LASTFM', help='dataset name: LASTFM MOOC WIKITALK WIKIPEDIA REDDIT STACKOVERFLOW BITCOIN GDELT')
+parser.add_argument('--data', type=str,default='GDELT', help='dataset name: LASTFM MOOC WIKITALK WIKIPEDIA REDDIT STACKOVERFLOW BITCOIN GDELT')
 parser.add_argument('--model_name', type=str, default='TGAT', help='name of stored model, such as TGAT, TGN, DySAT')
 parser.add_argument('--neighbor_num', type=lambda x: [int(i) for i in x.split(',')], default=[10, 10], help='control layer and sample Num, usage --neighbor_num "10,20"  ')
 parser.add_argument('--batch_size', type=int, default=2000, help='path to config file')
@@ -11,6 +11,8 @@ parser.add_argument('--gpu', type=str, default='0', help='which GPU to use')
 parser.add_argument('--use_inductive', action='store_true')
 parser.add_argument('--rand_edge_features', type=int, default=128, help='use random edge featrues')
 parser.add_argument('--rand_node_features', type=int, default=128, help='use random node featrues')
+parser.add_argument('--online_random_features', action='store_true',
+                    help='generate missing features on CUDA by ID instead of allocating host tables')
 parser.add_argument('--eval_neg_samples', type=int, default=1, help='how many negative samples to use at inference. Note: this will change the metric of test set to AP+AUC to AP+MRR!')
 # Sampler technique
 parser.add_argument('--threadNum', type=int, default=8, help='used in parallel sampler by TGL')
@@ -29,7 +31,7 @@ parser.add_argument('--fused_tgat_attention', action='store_true',
 parser.add_argument('--fused_kv', action='store_true', help='merge key and value projections in full-feature temporal attention')
 parser.add_argument('--fused_adam', action='store_true', help='use PyTorch fused CUDA Adam')
 parser.add_argument('--host_cache_fetch', action='store_true', help='pack partial-cache feature transfers on the CPU for two-layer TGAT')
-parser.add_argument('--tqdm_on', type=int, default=1, help='open the tqdm for better visualization of training process')
+parser.add_argument('--tqdm_on', type=int, default=1, help='show progress with at most one update per second')
 # deperated
 parser.add_argument('--config', type=str,default='', help='(deperated) config by model_name and neighbor_num')
 
@@ -100,19 +102,26 @@ set_seed(42)
 deviceInfo()
 
 # graph message
-g, df = load_graph(args.data)
+sample_param, memory_param, gnn_param, train_param = parse_config(args.config)
+g, df = load_graph(args.data, include_edge_ids=memory_param['type'] != 'none')
 allnodeNum = g['indptr'].shape[0] - 1
-allEdgeNum = g['eid'].shape[0]
-node_feats, edge_feats = load_feat(args.data, args.rand_edge_features, args.rand_node_features)
+node_feats, edge_feats = load_feat(
+    args.data, args.rand_edge_features, args.rand_node_features,
+    online_counts=(allnodeNum, len(df)) if args.online_random_features else None,
+)
 rawFeats=[node_feats, edge_feats]
-allnodeFeatSize = allnodeNum * node_feats.shape[1] * 4 / 1024 / 1024
-allEdgeFeatSize = allEdgeNum * edge_feats.shape[1] * 4 / 1024 / 1024
+online_features = any(isinstance(feat, OnlineFeatures) for feat in rawFeats)
+if online_features:
+    print('Online random features enabled. Skipping the feature cache and host cache fetch.')
+allnodeFeatSize, allEdgeFeatSize = [
+    feat.numel() * feat.element_size() / 1024**2 if isinstance(feat, torch.Tensor) else 0
+    for feat in rawFeats
+]
 print("Sum: {:.4f} GB, node: {:.4f} GB, edge: {:.4f} GB".format((allnodeFeatSize+allEdgeFeatSize)/1024,allnodeFeatSize/1024,allEdgeFeatSize/1024))
 
 # model config
-sample_param, memory_param, gnn_param, train_param = parse_config(args.config)
 sample_param['neighbor'] = args.neighbor_num
-if args.host_cache_fetch and not (
+if args.host_cache_fetch and not online_features and not (
     args.cache_method and 0 < args.cache_ratio < 1 and args.slim_trans == 2 and args.csr_out
     and memory_param['type'] == 'none' and gnn_param['arch'] == 'transformer_attention'
     and sample_param['history'] == 1 and sample_param['layer'] == gnn_param['layer'] == 2
@@ -122,7 +131,7 @@ if args.host_cache_fetch and not (
     parser.error("--host_cache_fetch requires a partial cache with CT and two-layer TGAT with CPU float32 features")
 train_edge_end = df[df['ext_roll'].gt(0)].index[0]
 val_edge_end = df[df['ext_roll'].gt(1)].index[0]
-CSR_CONFIG = [1,1,1] if args.csr_out and args.cache_ratio!=1 else []
+CSR_CONFIG = [1,1,1] if args.csr_out and (online_features or args.cache_ratio != 1) else []
 
 def get_inductive_links(df, train_edge_end, val_edge_end):
     train_df = df[:train_edge_end]
@@ -175,9 +184,9 @@ adam_options = {'fused': True} if args.fused_adam else {}
 optimizer = torch.optim.Adam(model.parameters(), lr=train_param['lr'], **adam_options)
 
 if 'all_on_gpu' in train_param and train_param['all_on_gpu']:
-    if node_feats is not None:
+    if isinstance(node_feats, torch.Tensor):
         node_feats = node_feats.cuda()
-    if edge_feats is not None:
+    if isinstance(edge_feats, torch.Tensor):
         edge_feats = edge_feats.cuda()
     if mailbox is not None:
         mailbox.move_to_gpu()
@@ -212,11 +221,9 @@ def eval(mode='val'):
     with torch.no_grad():
         total_loss = 0
         batch_groups = eval_df.groupby(eval_df.index // args.batch_size)
-        total_batches = len(eval_df) // args.batch_size + 1
-
         if args.tqdm_on:
-            iterator = tqdm(batch_groups, total=total_batches, 
-                        desc=f"val batches (size={args.batch_size})", leave=False)
+            iterator = tqdm(batch_groups, total=batch_groups.ngroups,
+                            desc=mode, mininterval=1.0, leave=False)
         else:
             iterator = batch_groups
         for _, rows in iterator:
@@ -255,7 +262,9 @@ def eval(mode='val'):
                 aucs_mrrs.append(roc_auc_score(y_true, y_pred))
             if mailbox is not None:
                 eid = rows['Unnamed: 0'].values
-                mem_edge_feats = edge_feats[eid] if edge_feats is not None else None
+                mem_edge_feats = edge_feats.fetch(eid) if isinstance(edge_feats, OnlineFeatures) else (
+                    edge_feats[eid] if edge_feats is not None else None
+                )
                 block = None
                 if memory_param['deliver_to'] == 'neighbors':
                     block = to_dgl_blocks(ret, sample_param['history'], reverse=True)[0][0]
@@ -309,7 +318,7 @@ for e in range(args.epochNum):
     # slim cache config
     if e ==0:
         print(args)
-    if args.cache_method or args.slim_trans:
+    if not online_features and (args.cache_method or args.slim_trans):
         if e == 0:
             cacheConfig = subGraphCacheConfig(args, args.data, args.cache_ratio, args.slim_trans, args.cache_method)
             args.cache_ratio = cacheConfig.init_cache(rawFeats)
@@ -319,15 +328,6 @@ for e in range(args.epochNum):
     group_key = group_indexes[random.randint(0, len(group_indexes) - 1)]
     grouped = df[:train_edge_end].groupby(group_key)
     grouped_data = df[:train_edge_end].groupby(group_indexes[random.randint(0, len(group_indexes) - 1)])
-    if args.tqdm_on:
-        grouped_list = list(grouped_data)
-        iterator = tqdm(grouped_list, 
-                        total=len(grouped_list),
-                        desc=f"Processing by {group_key}", 
-                        leave=False)
-    else:
-        iterator = grouped_data
-    
     if(args.thread_bind==3):# dynamic generate by pre-analyse
         output_filename = f"./DATA/{args.data}/{args.batch_size}/bind/{args.threadNum}/dynamic_{args.threadNum}.npy"
         loaded_data = np.load(output_filename)
@@ -338,7 +338,7 @@ for e in range(args.epochNum):
         else:
             # online generate
             simList = np.zeros((args.threadNum, args.threadNum), dtype=np.int64)
-            for itr, rows in iterator:
+            for itr, rows in grouped_data:
                 root_nodes = np.concatenate([rows.src.values, rows.dst.values, neg_link_sampler.sample(len(rows))]).astype(np.int32)
                 simList += calculate_similarity(root_nodes, args.threadNum)
             loaded_data = getBlossomBindMode(simList, args.threadNum)
@@ -348,6 +348,10 @@ for e in range(args.epochNum):
                 os.makedirs(os.path.dirname(output_common), exist_ok=True)
                 all_bind_modes_array = np.vstack(all_bind_modes)
                 np.save(output_common, all_bind_modes_array)
+    iterator = grouped_data
+    if args.tqdm_on:
+        iterator = tqdm(grouped_data, total=grouped_data.ngroups,
+                        desc=f"Epoch {e}", mininterval=1.0, leave=False)
     for itr, rows in iterator:
     # for itr, rows in df[:train_edge_end].groupby(group_indexes[random.randint(0, len(group_indexes) - 1)]): 
         if(args.thread_bind==3):
@@ -386,7 +390,7 @@ for e in range(args.epochNum):
                     inv_idx = len(ret)-1-idx
                     fm.cntE.append(torch.from_numpy(sampled_array(ret[inv_idx], "cntE")).cuda())
             
-        if  (args.cache_method or args.slim_trans) and ( args.cache_ratio!=1 or "TGN" in args.config):
+        if not online_features and (args.cache_method or args.slim_trans) and (args.cache_ratio != 1 or "TGN" in args.config):
             # 2 block
             if gnn_param['arch'] != 'identity':
                 mfgs = to_dgl_blocks(ret, sample_param['history'], fused_attention=args.fused_tgat_attention)
@@ -435,7 +439,10 @@ for e in range(args.epochNum):
 
         timeStack.time_push("t_prep")
         if mailbox is not None:
-            mem_edge_feats = edge_feats[rows['Unnamed: 0'].iloc[0]:rows['Unnamed: 0'].iloc[-1]+1]
+            if isinstance(edge_feats, OnlineFeatures):
+                mem_edge_feats = edge_feats.fetch(rows['Unnamed: 0'].values)
+            else:
+                mem_edge_feats = edge_feats[rows['Unnamed: 0'].iloc[0]:rows['Unnamed: 0'].iloc[-1]+1] if edge_feats is not None else None
             block = None
             if memory_param['deliver_to'] == 'neighbors':
                 block = to_dgl_blocks(ret, sample_param['history'], reverse=True)[0][0]
@@ -454,6 +461,7 @@ for e in range(args.epochNum):
     timeStack.save_print_time(pFlag=True)
 
 timeStack.print_avg_stats()
+PRINT_PEAK_MEM()
 print('Loading model at epoch {}...'.format(best_e))
 
 # test

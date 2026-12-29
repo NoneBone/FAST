@@ -1,3 +1,5 @@
+from collections import deque
+
 import torch
 import os
 import yaml
@@ -9,7 +11,21 @@ import sampler_core
 from fast_util.efficientGOP import *
 from fast_util.helper import *
 
-def load_feat(d, rand_de=128, rand_dn=128):
+class OnlineFeatures:
+    def __init__(self, count, width, kind):
+        self.shape = (count, width)
+        self.kind = kind
+
+    def fetch(self, ids):
+        from fast_util.id_features import generate_features
+
+        ids = torch.as_tensor(ids)
+        if ids.dtype not in (torch.int32, torch.int64):
+            ids = ids.long()
+        return generate_features(ids.cuda(), self.shape[1], kind=self.kind)
+
+
+def load_feat(d, rand_de=128, rand_dn=128, *, online_counts=None):
     node_feats = None
     if os.path.exists('DATA/{}/node_features.pt'.format(d)):
         node_feats = torch.load('DATA/{}/node_features.pt'.format(d))
@@ -20,6 +36,14 @@ def load_feat(d, rand_de=128, rand_dn=128):
         edge_feats = torch.load('DATA/{}/edge_features.pt'.format(d))
         if edge_feats.dtype == torch.bool:
             edge_feats = edge_feats.type(torch.float32)
+    if online_counts is not None:
+        node_count, edge_count = online_counts
+        fixed_width = 172 if d in ('STACKOVERFLOW', 'BITCOIN', 'WIKITALK') else None
+        if node_feats is None and rand_dn > 0:
+            node_feats = OnlineFeatures(node_count, fixed_width or rand_dn, 'node')
+        if edge_feats is None and rand_de > 0:
+            edge_feats = OnlineFeatures(edge_count, fixed_width or rand_de, 'edge')
+        return node_feats, edge_feats
     if rand_de > 0:
         if d == 'LASTFM':
             edge_feats = torch.randn(1293103, rand_de)
@@ -52,8 +76,26 @@ def load_feat(d, rand_de=128, rand_dn=128):
             node_feats = torch.randn(10985, rand_dn)
     return node_feats, edge_feats
 
-def load_graph(d):
-    df = pd.read_csv('DATA/{}/edges.csv'.format(d))
+def load_graph(d, *, include_edge_ids=True):
+    csv_path = 'DATA/{}/edges.csv'.format(d)
+    dtypes = {'src': np.int32, 'dst': np.int32, 'time': np.float32, 'ext_roll': np.int8}
+    if include_edge_ids and 'Unnamed: 0' in pd.read_csv(csv_path, nrows=0).columns:
+        # Some exports also have an extra unnamed CSV index. Keep the original edge ID.
+        dtypes['Unnamed: 0'] = np.int32
+
+    with pd.read_csv(csv_path, usecols=list(dtypes), dtype=dtypes, chunksize=1_000_000) as reader:
+        chunks = deque(reader)
+    nrows = sum(len(chunk) for chunk in chunks)
+    columns = {name: np.empty(nrows, dtype=dtype) for name, dtype in dtypes.items()}
+    offset = 0
+    while chunks:
+        chunk = chunks.popleft()
+        end = offset + len(chunk)
+        for name, values in columns.items():
+            values[offset:end] = chunk[name].to_numpy(copy=False)
+        offset = end
+        del chunk
+    df = pd.DataFrame(columns, copy=False)
     g = np.load('DATA/{}/ext_full.npz'.format(d))
     return g, df
 
@@ -165,7 +207,9 @@ def prepare_input(mfgs, node_feats, edge_feats, combine_first=False, pinned=Fals
     i = 0
     if node_feats is not None:
         for b in mfgs[0]:
-            if pinned:
+            if isinstance(node_feats, OnlineFeatures):
+                b.srcdata['h'] = node_feats.fetch(b.srcdata['ID'])
+            elif pinned:
                 if nids is not None:
                     idx = nids[i]
                 else:
@@ -179,7 +223,7 @@ def prepare_input(mfgs, node_feats, edge_feats, combine_first=False, pinned=Fals
                 srch = node_feats[b.srcdata['ID'].long().to(node_feats.device)].float()
                 # import pdb; pdb.set_trace()
                 t_s2 = time.time()
-                if edge_feats.device.type == 'cuda':
+                if srch.is_cuda:
                     b.srcdata['h'] = srch
                 else:
                     b.srcdata['h'] = srch.cuda()
@@ -192,7 +236,9 @@ def prepare_input(mfgs, node_feats, edge_feats, combine_first=False, pinned=Fals
         for mfg in mfgs:
             for b in mfg:
                 if b.num_src_nodes() > b.num_dst_nodes():
-                    if pinned:
+                    if isinstance(edge_feats, OnlineFeatures):
+                        b.edata['f'] = edge_feats.fetch(b.edata['ID'])
+                    elif pinned:
                         if eids is not None:
                             idx = eids[i]
                         else:
