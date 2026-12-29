@@ -5,7 +5,7 @@ import triton
 import triton.language as tl
 
 
-STREAMS = {"node": 0x243F6A88, "edge": 0x85A308D3}
+from fast_util.host_features import STREAMS
 DEFAULT_BITS = 4
 
 

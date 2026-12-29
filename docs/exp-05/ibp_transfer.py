@@ -31,6 +31,34 @@ def unpack_rows(payload, ends, slots, flags, count, width: tl.constexpr, block: 
 
 
 class EncodedTable:
+    @classmethod
+    def from_rows(cls, shape, read_rows, chunk_rows):
+        """Fit once and encode bounded chunks from a CPU row source."""
+        table = cls.__new__(cls)
+        count, width = shape
+        start = perf_counter()
+        sample = np.linspace(0, count - 1, min(count, CALIBRATION_ROWS), dtype=np.int64)
+        fit = read_rows(sample).contiguous().view(torch.int32).cuda()
+        table.mask, table.bitval = ibp.preprocess(fit)
+        torch.cuda.synchronize()
+        table.fit_ms = (perf_counter() - start) * 1e3
+
+        start = perf_counter()
+        table.rows = np.empty(shape, dtype=np.int32)
+        table.lengths = np.empty(count, dtype=np.int32)
+        table.compressed_rows = 0
+        for offset in range(0, count, chunk_rows):
+            end = min(count, offset + chunk_rows)
+            encoded = read_rows(np.arange(offset, end)).contiguous().view(torch.int32).cuda()
+            sizes = ibp.get_compress_size(encoded, table.mask, table.bitval).cpu().numpy()
+            bitmap = ibp.compress_inplace(encoded, table.mask, table.bitval).cpu().numpy()
+            flags = np.unpackbits(bitmap.view(np.uint8), bitorder="little", count=end - offset)
+            table.rows[offset:end] = encoded.cpu().numpy()
+            table.lengths[offset:end] = np.where(flags, sizes // 4, width)
+            table.compressed_rows += int(flags.sum())
+        table.encode_ms = (perf_counter() - start) * 1e3
+        return table
+
     def __init__(self, table, calibration):
         start = perf_counter()
         words = table.view(torch.int32)

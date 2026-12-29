@@ -1,7 +1,7 @@
 import argparse
 
 parser=argparse.ArgumentParser()
-parser.add_argument('--data', type=str,default='GDELT', help='dataset name: LASTFM MOOC WIKITALK WIKIPEDIA REDDIT STACKOVERFLOW BITCOIN GDELT')
+parser.add_argument('--data', type=str,default='LASTFM', help='dataset name: LASTFM MOOC WIKITALK WIKIPEDIA REDDIT STACKOVERFLOW BITCOIN GDELT')
 parser.add_argument('--model_name', type=str, default='TGAT', help='name of stored model, such as TGAT, TGN, DySAT')
 parser.add_argument('--neighbor_num', type=lambda x: [int(i) for i in x.split(',')], default=[10, 10], help='control layer and sample Num, usage --neighbor_num "10,20"  ')
 parser.add_argument('--batch_size', type=int, default=2000, help='path to config file')
@@ -12,7 +12,11 @@ parser.add_argument('--use_inductive', action='store_true')
 parser.add_argument('--rand_edge_features', type=int, default=128, help='use random edge featrues')
 parser.add_argument('--rand_node_features', type=int, default=128, help='use random node featrues')
 parser.add_argument('--online_random_features', action='store_true',
-                    help='generate missing features on CUDA by ID instead of allocating host tables')
+                    help='generate missing features in host memory by ID')
+parser.add_argument('--use_ibp', type=int, choices=(0, 1), default=0,
+                    help='upload IBP feature rows and decode on CUDA')
+parser.add_argument('--feature_io_stats', action='store_true',
+                    help='measure training feature payload and metadata uploaded to CUDA')
 parser.add_argument('--eval_neg_samples', type=int, default=1, help='how many negative samples to use at inference. Note: this will change the metric of test set to AP+AUC to AP+MRR!')
 # Sampler technique
 parser.add_argument('--threadNum', type=int, default=8, help='used in parallel sampler by TGL')
@@ -111,8 +115,23 @@ node_feats, edge_feats = load_feat(
 )
 rawFeats=[node_feats, edge_feats]
 online_features = any(isinstance(feat, OnlineFeatures) for feat in rawFeats)
+feature_io = None
+use_feature_io = args.feature_io_stats or bool(args.use_ibp)
+if use_feature_io and (
+    memory_param['type'] != 'none' or gnn_param['arch'] != 'transformer_attention'
+    or sample_param['history'] != 1 or sample_param['layer'] != gnn_param['layer'] or gnn_param['layer'] != 2
+    or sample_param.get('no_sample') or train_param.get('combine_neighs')
+    or any(feat is None for feat in rawFeats) or args.host_cache_fetch
+    or train_param.get('all_on_gpu') or (args.slim_trans == 2 and not args.csr_out)
+    or (args.cache_ratio != 0 and (args.cache_method != 2 or not 0 < args.cache_ratio < 1))
+    or (args.cache_ratio != 0 and rawFeats[0].shape[1] != rawFeats[1].shape[1])
+):
+    parser.error('Feature I/O supports two-layer TGAT with host features, CT for deduplication, '
+                 'and either no GPU cache or a partial greedy cache with equal feature widths')
+if use_feature_io and not getattr(sampler_core, 'has_per_block_csr_flags', False):
+    parser.error('Rebuild sampler_core before running the feature I/O comparison')
 if online_features:
-    print('Online random features enabled. Skipping the feature cache and host cache fetch.')
+    print('Generating missing feature rows in host memory by ID.', flush=True)
 allnodeFeatSize, allEdgeFeatSize = [
     feat.numel() * feat.element_size() / 1024**2 if isinstance(feat, torch.Tensor) else 0
     for feat in rawFeats
@@ -132,6 +151,9 @@ if args.host_cache_fetch and not online_features and not (
 train_edge_end = df[df['ext_roll'].gt(0)].index[0]
 val_edge_end = df[df['ext_roll'].gt(1)].index[0]
 CSR_CONFIG = [1,1,1] if args.csr_out and (online_features or args.cache_ratio != 1) else []
+if use_feature_io:
+    unique_edges = int(args.slim_trans == 2)
+    CSR_CONFIG = [unique_edges, unique_edges, 1]
 
 def get_inductive_links(df, train_edge_end, val_edge_end):
     train_df = df[:train_edge_end]
@@ -247,7 +269,10 @@ def eval(mode='val'):
                 mfgs = to_dgl_blocks(ret, sample_param['history'], fused_attention=args.fused_tgat_attention)
             else:
                 mfgs = node_to_dgl_blocks(root_nodes, ts)
-            mfgs = prepare_input(mfgs, node_feats, edge_feats, combine_first=combine_first)
+            if feature_io is not None:
+                mfgs = feature_io.prepare(mfgs, ret)
+            else:
+                mfgs = prepare_input(mfgs, node_feats, edge_feats, combine_first=combine_first)
             if mailbox is not None:
                 mailbox.prep_input_mails(mfgs[0])
             pred_pos, pred_neg = model(mfgs, neg_samples=neg_samples)
@@ -318,7 +343,17 @@ for e in range(args.epochNum):
     # slim cache config
     if e ==0:
         print(args)
-    if not online_features and (args.cache_method or args.slim_trans):
+    if use_feature_io:
+        if e == 0:
+            from fast_util.feature_io import FeatureIO
+
+            cache = (subGraphCacheConfig(args, args.data, args.cache_ratio, args.slim_trans, args.cache_method)
+                     if args.cache_ratio else None)
+            feature_io = FeatureIO(rawFeats, unique=args.slim_trans == 2,
+                                   use_ibp=bool(args.use_ibp), cache=cache)
+            del cache
+        feature_io.reset()
+    elif not online_features and (args.cache_method or args.slim_trans):
         if e == 0:
             cacheConfig = subGraphCacheConfig(args, args.data, args.cache_ratio, args.slim_trans, args.cache_method)
             args.cache_ratio = cacheConfig.init_cache(rawFeats)
@@ -390,7 +425,10 @@ for e in range(args.epochNum):
                     inv_idx = len(ret)-1-idx
                     fm.cntE.append(torch.from_numpy(sampled_array(ret[inv_idx], "cntE")).cuda())
             
-        if not online_features and (args.cache_method or args.slim_trans) and (args.cache_ratio != 1 or "TGN" in args.config):
+        if feature_io is not None:
+            mfgs = to_dgl_blocks(ret, sample_param['history'], fused_attention=args.fused_tgat_attention)
+            mfgs = feature_io.prepare(mfgs, ret)
+        elif not online_features and (args.cache_method or args.slim_trans) and (args.cache_ratio != 1 or "TGN" in args.config):
             # 2 block
             if gnn_param['arch'] != 'identity':
                 mfgs = to_dgl_blocks(ret, sample_param['history'], fused_attention=args.fused_tgat_attention)
@@ -451,6 +489,9 @@ for e in range(args.epochNum):
         timeStack.time_pop() # "t_prep"
         timeStack.time_pop() # "t_tot"
     
+    if feature_io is not None:
+        print(f'Feature H2D train epoch {e}: payload_bytes={feature_io.payload_bytes} '
+              f'metadata_bytes={feature_io.metadata_bytes}', flush=True)
     ap, auc = eval('val')
     if e > 2 and ap > best_ap:
         best_e = e

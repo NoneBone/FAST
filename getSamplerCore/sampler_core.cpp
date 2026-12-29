@@ -651,14 +651,13 @@ inline void combine_coo(TemporalGraphBlock &_ret, int active_threads)
             for (int i = 0; i < num_layers; i++)
             {
                 for (int history = 0; history < num_history; ++history) {
-                    ret.push_back(std::make_shared<TemporalGraphBlock>());
-                }
-                if (csrFlag.size() >= 3) {
-                    ret[0]->uniFlag = csrFlag[0];
-                    ret[0]->invFlag = csrFlag[1];
-                    ret[0]->cntFlag = csrFlag[2];
-                } else {
-                    // std::cout << "Error: csrFlag size must be at least 3" << std::endl;
+                    auto block = std::make_shared<TemporalGraphBlock>();
+                    if (csrFlag.size() >= 3) {
+                        block->uniFlag = csrFlag[0];
+                        block->invFlag = csrFlag[1];
+                        block->cntFlag = csrFlag[2];
+                    }
+                    ret.push_back(std::move(block));
                 }
                 if ((first_layer) || ((prop_time) && num_history == 1) || (recent))
                 {
@@ -1080,6 +1079,7 @@ py::array block_array(const std::shared_ptr<TemporalGraphBlock> &block,
 PYBIND11_MODULE(sampler_core, m)
 {
     m.attr("has_readonly_block_views") = true;
+    m.attr("has_per_block_csr_flags") = true;
     py::class_<TemporalGraphBlock, std::shared_ptr<TemporalGraphBlock>>(m, "TemporalGraphBlock")
         .def(py::init<std::vector<NodeIDType> &, std::vector<NodeIDType> &,
                       std::vector<EdgeIDType> &, std::vector<TimeStampType> &,

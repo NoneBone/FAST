@@ -11,18 +11,7 @@ import sampler_core
 from fast_util.efficientGOP import *
 from fast_util.helper import *
 
-class OnlineFeatures:
-    def __init__(self, count, width, kind):
-        self.shape = (count, width)
-        self.kind = kind
-
-    def fetch(self, ids):
-        from fast_util.id_features import generate_features
-
-        ids = torch.as_tensor(ids)
-        if ids.dtype not in (torch.int32, torch.int64):
-            ids = ids.long()
-        return generate_features(ids.cuda(), self.shape[1], kind=self.kind)
+from fast_util.host_features import OnlineFeatures
 
 
 def load_feat(d, rand_de=128, rand_dn=128, *, online_counts=None):
