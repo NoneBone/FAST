@@ -51,11 +51,30 @@ bash docs/exp-07/trace.sh /tmp/exp-07-nsys-results
 
 从投影后的 Q/K/V 开始，覆盖按边计算 Q/K 点积、LeakyReLU、按目标节点做 CSR softmax、注意力 Dropout 和消息求和。输出是每个目标节点、每个头的聚合向量。测试直接调用论文版的 fastAgg softmax 和聚合算子，并与按目标节点独立执行 PyTorch softmax 和加权求和的参考实现比较输出及 Q/K/V 梯度。
 
-单测固定 6,000 个目标节点、60,000 条边、2 个头和每头 50 维。节点度数按 `0, 1, 9, 10, 15, 25` 循环，覆盖孤立节点和非均匀归约。分别验证注意力 Dropout 为 0 和 0.1 的训练路径。性能实验仍使用每个节点度数恒为 10 的输入。
+单测固定 6,000 个目标节点、60,000 条边、2 个头和每头 50 维。节点度数按 `0, 1, 9, 10, 15, 25` 循环，覆盖孤立节点和非均匀归约。分别验证注意力 Dropout 为 0 和 0.1 的训练路径。第 1 节的独立 Edge Softmax 剖析使用每个节点度数恒为 10 的输入。
 
 ```sh
 /home/l8w/miniconda3/envs/cp38/bin/python docs/exp-07/test_tgat_attention.py
 ```
+
+### 融合前后性能对比
+
+在 `07-FAST` 目录运行以下命令。默认交替测量融合前的论文版 fastAgg 路径（`original`）和融合 Attention（`fused`），并输出各阶段耗时和加速比。用 `--backend original` 或 `--backend fused` 可单独计时。
+
+```sh
+/home/l8w/miniconda3/envs/cp38/bin/python docs/exp-07/test_tgat_attention.py --benchmark
+```
+
+RTX 4060 Ti、CUDA 11.8、FP32 实测。两条路径共用单测的非均匀度数、连续 Q/K/V、预建图索引和上游梯度。每个 Dropout 配置下各预热 20 次，再各采样 100 次。计时从投影后的 Q/K/V 到聚合输出，并计算 Q/K/V 梯度。表中为同步 CPU 墙钟时间的中位数，单位为 µs。脚本同时输出 CUDA Event 时间。
+
+| Dropout | 路径 | 前向 | 反向 | 前后向合计 | 合计加速 |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 0 | 融合前 fastAgg | 1082.21 | 1329.79 | 2410.51 | 1.00× |
+| 0 | 融合 Attention | 270.44 | 409.31 | 674.90 | 3.57× |
+| 0.1 | 融合前 fastAgg | 1108.03 | 1348.96 | 2468.54 | 1.00× |
+| 0.1 | 融合 Attention | 292.51 | 425.46 | 742.44 | 3.32× |
+
+合计取每次前后向总耗时的中位数，加速比为融合前耗时除以融合后耗时。计时包含 fastAgg 接口自身的同步开销，范围限于注意力算子及其梯度。
 
 # 2. 算子优化
 ## 融合 Attention 优化优先级
