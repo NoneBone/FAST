@@ -2,6 +2,27 @@ import torch
 import resource
 import time
 
+
+class RowProgress:
+    def __init__(self, label, total):
+        self.label = label
+        self.total = total
+        self.start = time.monotonic()
+        self.next_update = self.start + 5
+        self.report(0, self.start)
+
+    def update(self, rows):
+        now = time.monotonic()
+        if rows == self.total or now >= self.next_update:
+            self.report(rows, now)
+            self.next_update = now + 5
+
+    def report(self, rows, now):
+        percent = 100 * rows / self.total if self.total else 100
+        print(f'{self.label}: {rows:,}/{self.total:,} rows '
+              f'({percent:.1f}%), elapsed {now - self.start:.1f}s', flush=True)
+
+
 class nvtxTimeTable(object):
     def __init__(self, allTimeStr=None, use_nvtx=False):
         '''

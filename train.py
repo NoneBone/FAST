@@ -15,6 +15,8 @@ parser.add_argument('--online_random_features', action='store_true',
                     help='generate missing features in host memory by ID')
 parser.add_argument('--use_ibp', type=int, choices=(0, 1), default=0,
                     help='upload IBP feature rows and decode on CUDA')
+parser.add_argument('--ibp_on_demand', action='store_true',
+                    help='pack requested IBP rows in host memory instead of keeping an encoded host table')
 parser.add_argument('--feature_io_stats', action='store_true',
                     help='measure training feature payload and metadata uploaded to CUDA')
 parser.add_argument('--eval_neg_samples', type=int, default=1, help='how many negative samples to use at inference. Note: this will change the metric of test set to AP+AUC to AP+MRR!')
@@ -42,6 +44,8 @@ parser.add_argument('--config', type=str,default='', help='(deperated) config by
 parser.add_argument('--export_tgat_onnx', metavar='PATH',
                     help='export the prepared first training batch forward to ONNX and exit')
 args=parser.parse_args()
+if args.ibp_on_demand and not args.use_ibp:
+    parser.error('--ibp_on_demand requires --use_ibp 1')
 if args.export_tgat_onnx and (
     args.model_name != 'TGAT' or len(args.neighbor_num) != 2 or args.epochNum < 1
     or (args.fast_agg, args.fast_esm, args.csr_out) not in ((0, 0, 0), (1, 1, 1))
@@ -124,19 +128,32 @@ if use_feature_io and (
     or any(feat is None for feat in rawFeats) or args.host_cache_fetch
     or train_param.get('all_on_gpu') or (args.slim_trans == 2 and not args.csr_out)
     or (args.cache_ratio != 0 and (args.cache_method != 2 or not 0 < args.cache_ratio < 1))
-    or (args.cache_ratio != 0 and rawFeats[0].shape[1] != rawFeats[1].shape[1])
 ):
     parser.error('Feature I/O supports two-layer TGAT with host features, CT for deduplication, '
-                 'and either no GPU cache or a partial greedy cache with equal feature widths')
+                 'and either no GPU cache or a partial greedy cache')
+if args.use_ibp and not online_features:
+    parser.error('--use_ibp requires B=4 online random features for nodes or edges')
 if use_feature_io and not getattr(sampler_core, 'has_per_block_csr_flags', False):
     parser.error('Rebuild sampler_core before running the feature I/O comparison')
 if online_features:
     print('Generating missing feature rows in host memory by ID.', flush=True)
-allnodeFeatSize, allEdgeFeatSize = [
-    feat.numel() * feat.element_size() / 1024**2 if isinstance(feat, torch.Tensor) else 0
-    for feat in rawFeats
-]
-print("Sum: {:.4f} GB, node: {:.4f} GB, edge: {:.4f} GB".format((allnodeFeatSize+allEdgeFeatSize)/1024,allnodeFeatSize/1024,allEdgeFeatSize/1024))
+feature_sizes = []
+feature_bytes = 0
+for kind, feat in zip(('node', 'edge'), rawFeats):
+    if feat is None:
+        feature_sizes.append(f'{kind}: none')
+        continue
+    rows, width = feat.shape
+    if isinstance(feat, OnlineFeatures):
+        size = rows * width * 4
+        dtype = 'float32, online'
+    else:
+        size = feat.numel() * feat.element_size()
+        dtype = str(feat.dtype).replace('torch.', '')
+    feature_bytes += size
+    feature_sizes.append(f'{kind}: {rows:,} x {width:,} ({dtype}, {size / 1024**3:.4f} GiB)')
+print(f'Feature table sizes: total {feature_bytes / 1024**3:.4f} GiB; '
+      + '; '.join(feature_sizes), flush=True)
 
 # model config
 sample_param['neighbor'] = args.neighbor_num
@@ -350,7 +367,8 @@ for e in range(args.epochNum):
             cache = (subGraphCacheConfig(args, args.data, args.cache_ratio, args.slim_trans, args.cache_method)
                      if args.cache_ratio else None)
             feature_io = FeatureIO(rawFeats, unique=args.slim_trans == 2,
-                                   use_ibp=bool(args.use_ibp), cache=cache)
+                                   use_ibp=bool(args.use_ibp), ibp_on_demand=args.ibp_on_demand,
+                                   cache=cache)
             del cache
         feature_io.reset()
     elif not online_features and (args.cache_method or args.slim_trans):

@@ -1,6 +1,7 @@
 import numpy as np
 import torch
 import random
+from fast_util.helper import RowProgress
 from utils import *
 from sampler_core import ParallelSampler
 
@@ -53,32 +54,36 @@ class preSampler:
         return avg_rate
 
 def get_num(data):
-    if (data == 'BITCOIN'):
-        node_num = 24575383
-        edge_num = 122948162
-    elif (data == 'WIKITALK'):
-        node_num = 1140149
-        edge_num = 7833140
-    elif (data == 'STACKOVERFLOW'):
-        node_num = 2601977
-        edge_num = 63497049
-    elif (data == 'GDELT'):
-        node_num = 16682
-        edge_num = 191290883
-    elif (data == 'LASTFM'):
-        node_num = 1980
-        edge_num = 1293103
-    elif (data == 'MOOC'):
-        node_num = 7144
-        edge_num = 411749
-    elif (data == 'REDDIT'):
-        node_num = 10984
-        edge_num = 672447
-    elif (data == 'WIKIPEDIA'):
-        node_num = 9228
-        edge_num = 157474
-    return (node_num, edge_num)
-
+    """Return the node and edge ID capacities of the on-disk CSR graph."""
+    with np.load(f'DATA/{data}/ext_full.npz') as graph:
+        node_count = len(graph['indptr']) - 1
+        edge_count = int(graph['eid'].max(initial=-1)) + 1
+    return node_count, edge_count
+    # if (data == 'BITCOIN'):
+    #     node_num = 24575383
+    #     edge_num = 122948162
+    # elif (data == 'WIKITALK'):
+    #     node_num = 1140149
+    #     edge_num = 7833140
+    # elif (data == 'STACKOVERFLOW'):
+    #     node_num = 2601977
+    #     edge_num = 63497049
+    # elif (data == 'GDELT'):
+    #     node_num = 16682
+    #     edge_num = 191290883
+    # elif (data == 'LASTFM'):
+    #     node_num = 1980
+    #     edge_num = 1293103
+    # elif (data == 'MOOC'):
+    #     node_num = 7144
+    #     edge_num = 411749
+    # elif (data == 'REDDIT'):
+    #     node_num = 10984
+    #     edge_num = 672447
+    # elif (data == 'WIKIPEDIA'):
+    #     node_num = 9228
+    #     edge_num = 157474
+    # return (node_num, edge_num)
 
 def maxinumCacheHitRate(cap, score1, score2):
     """Batch processing based on priority queue """
@@ -144,14 +149,10 @@ class subGraphCacheConfig:
             self.localid2cacheid_node.requires_grad_(False)
             self.localid2cacheid_edge.requires_grad_(False)
 
-    def get_hot_cts(self, preRate=1.):
+    def get_hot_cts(self, preRate=1., *, report_progress=False):
         '''
         preRate: if 1: save/load npy, else: regenerate.
         '''
-        all_num_node, all_num_edge  = get_num(self.args.data)
-
-        sample_num_node = torch.zeros(all_num_node).cuda()
-        sample_num_edge = torch.zeros(all_num_edge).cuda()
         # If the file exists, it will be read; otherwise, resampling will be performed.
         output_common = f"./EXP_ITERATION/00-DATA/{self.args.data}/{self.args.batch_size}/09-hotID/TYPE.npy"
         if preRate==1 and os.path.exists(output_common.replace("TYPE","node_hid")) and os.path.exists(output_common.replace("TYPE","edge_hid")):
@@ -162,7 +163,10 @@ class subGraphCacheConfig:
 
             return [[node_hid], [node_sc_ct]], [[edge_hid], [edge_sc_ct]]
         else:
-            # sample
+            sample_num_node = torch.zeros(self.node_num, device=self.devID)
+            sample_num_edge = torch.zeros(self.edge_num, device=self.devID)
+            if report_progress:
+                print('Cache presampling: loading graph and initializing sampler...', flush=True)
             g, df = load_graph(self.args.data, include_edge_ids=False)
             group_indexes = list()
             train_edge_end = int(df[df['ext_roll'].gt(0)].index[0] * preRate)
@@ -176,6 +180,8 @@ class subGraphCacheConfig:
                                     sample_param['strategy']=='recent', sample_param['prop_time'],
                                     sample_param['history'], float(sample_param['duration']))
             
+            progress = RowProgress('Cache presampling (training edges)', train_edge_end) if report_progress else None
+            processed = 0
             for _, rows in df[:train_edge_end].groupby(group_indexes[random.randint(0, len(group_indexes) - 1)]):
                 root_nodes = np.concatenate([rows.src.values, rows.dst.values, neg_link_sampler.sample(len(rows))]).astype(np.int32)
                 ts = np.concatenate([rows.time.values, rows.time.values, rows.time.values]).astype(np.float32)
@@ -190,6 +196,12 @@ class subGraphCacheConfig:
                         sample_num_node[torch.from_numpy(sampled_array(r, "nodes")).cuda()] += 1
                         sample_num_edge[torch.from_numpy(sampled_array(r, "eid")).cuda()] += 1
 
+                if progress is not None:
+                    processed += len(rows)
+                    progress.update(processed)
+
+            if report_progress:
+                print('Cache presampling: sorting node and edge frequencies...', flush=True)
             node_score_ct, indices_node = torch.sort(sample_num_node,descending=True)
             edge_score_ct, indices_edge = torch.sort(sample_num_edge,descending=True)
             if preRate==1:

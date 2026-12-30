@@ -1,4 +1,4 @@
-"""Print the eight WIKITALK feature-transfer groups as a Markdown table."""
+"""Print the selected feature-transfer groups as a Markdown table."""
 
 import argparse
 from pathlib import Path
@@ -31,12 +31,13 @@ def read_metrics(path):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('log_dir', type=Path)
+    parser.add_argument('--groups', nargs='+', type=int, choices=range(1, 9), default=range(1, 9))
     args = parser.parse_args()
     print('| 组 | 特征传输 | GPU 缓存 | t_tot (s) | t_prep (s) | H2D (GB) | Train loss | Val AP | Val AUC | 状态 |')
     print('|---|---|---|---:|---:|---:|---:|---:|---:|---|')
-    for index in range(8):
-        metrics = read_metrics(args.log_dir / f'group-{index + 1}.log')
-        cells = [str(index + 1), METHODS[index % 4], '20%' if index >= 4 else '0%', *metrics]
+    for group in args.groups:
+        metrics = read_metrics(args.log_dir / f'group-{group}.log')
+        cells = [str(group), METHODS[(group - 1) % 4], '20%' if group >= 5 else '0%', *metrics]
         print('| ' + ' | '.join(cells) + ' |')
 
 
